@@ -3,6 +3,7 @@ This is the python script for question 1. In this script, you are required to im
 """
 from lib_piglet.utils.tools import eprint
 import glob, os, sys
+import heapq  # 用于 A* 的优先队列
 
 #import necessary modules that this python scripts need.
 try:
@@ -45,36 +46,100 @@ def get_path(start: tuple, start_direction: int, goal: tuple, rail: GridTransiti
     ############
     # Below is an dummy path finding implementation,
     # which always choose the first available transition of current state.
-    #
-    # Replace these with your implementation and return a list of (x,y) tuple as your plan.
-    # Your plan should avoid conflicts with paths in existing_paths.
+    # result in few agents done, large SIC, high p_score, low f_score.
     ############
-    path = []
-    loc = start
-    direction = start_direction
-    for t in range(0, int(max_timestep/10)):
-        path.append(loc)
-        if loc == goal:
-            break;
-        valid_transitions = rail.get_transitions(loc[0],loc[1],direction)
-        for i in range(0,len(valid_transitions)):
-            if valid_transitions[i]:
-                new_x=loc[0]
-                new_y=loc[1]
-                action = i
-                if action == Directions.NORTH:
-                    new_x -= 1
-                elif action == Directions.EAST:
-                    new_y += 1
-                elif action == Directions.SOUTH:
-                    new_x += 1
-                elif action == Directions.WEST:
-                    new_y -= 1
-                loc = (new_x,new_y)
-                direction = action
+    # path = []
+    # loc = start
+    # direction = start_direction
+    # for t in range(0, int(max_timestep/10)):
+    #     path.append(loc)
+    #     if loc == goal:
+    #         break;
+    #     valid_transitions = rail.get_transitions(loc[0],loc[1],direction)
+    #     for i in range(0,len(valid_transitions)):
+    #         if valid_transitions[i]:
+    #             new_x=loc[0]
+    #             new_y=loc[1]
+    #             action = i
+    #             if action == Directions.NORTH:
+    #                 new_x -= 1
+    #             elif action == Directions.EAST:
+    #                 new_y += 1
+    #             elif action == Directions.SOUTH:
+    #                 new_x += 1
+    #             elif action == Directions.WEST:
+    #                 new_y -= 1
+    #             loc = (new_x,new_y)
+    #             direction = action
+    #             break;
+    # return path
 
-                break;
-    return path
+    # use A* to find the path
+    # deccrease the failed agents and the completed agents SIC
+
+    def _heuristic(pos: tuple, goal: tuple) -> int:
+        # use manhattan distance as the heuristic
+        return abs(pos[0] - goal[0]) + abs(pos[1] - goal[1])
+
+    def _move(pos: tuple, direction: int) -> tuple:
+        # according to the direction, return the next position
+        x, y = pos[0], pos[1]
+        if direction == Directions.NORTH:
+            return (x - 1, y)
+        elif direction == Directions.EAST:
+            return (x, y + 1)
+        elif direction == Directions.SOUTH:
+            return (x + 1, y)
+        else:  # Directions.WEST
+            return (x, y - 1)
+
+    # define the state, the successor of the same grid with different next direction
+    start_state = (start[0], start[1], start_direction)
+
+    # defihe the unique id for the state
+    autoincre_id = [0]
+    # push the state to the priority queue
+    def _push(pq, g, state, path):
+        x, y, d = state
+        h = _heuristic((x, y), goal)
+        autoincre_id[0] += 1
+        heapq.heappush(pq, (g + h, autoincre_id[0], g, state, path))
+
+    # define the open list
+    open_heap = []
+    _push(open_heap, 0, start_state, [start])
+    # define the closed list
+    closed = set()  # the states that have been expanded
+
+    while open_heap:
+        f, _, g, (x, y, d), path = heapq.heappop(open_heap)
+        state = (x, y, d)
+        if state in closed:
+            continue
+        closed.add(state)
+        # if the state is the goal, return the path
+        if (x, y) == goal:
+            return path
+        # if the timestep is greater than the max timestep, continue
+        if g >= max_timestep:
+            continue
+        valid_transitions = rail.get_transitions(x, y, d)
+        # for each valid transition, push the new state to the open list
+        for action in range(len(valid_transitions)):
+            if not valid_transitions[action]:
+                continue
+            new_pos = _move((x, y), action)
+            new_state = (new_pos[0], new_pos[1], action)
+            # if the new state is in the closed list, continue
+            if new_state in closed:
+                continue
+            # update the path
+            new_path = path + [new_pos]
+            # push the new state to the open list
+            _push(open_heap, g + 1, new_state, new_path)
+
+    # if the path is not found, return the start position
+    return path if path else [start]
 
 
 #########################
