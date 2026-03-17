@@ -2,6 +2,7 @@
 from lib_piglet.utils.tools import eprint
 from typing import List, Tuple
 import glob, os, sys, time, json, heapq
+from collections import defaultdict  # MOD: 用于快速构建 reservation table
 
 #import necessary modules that this python scripts need.
 try:
@@ -125,6 +126,39 @@ def _has_conflict(
             return True
     return False
 
+
+# MOD: 预构建时空占用表（reservation table），把冲突检测从 O(agents) 降到 O(1)
+def _build_reservations(
+    paths: List[List[Tuple[int, int]]],
+    horizon: int,
+):
+    """
+    将多条路径转换为两类占用信息（仅到 horizon）：
+    - vertex_occ[t] = {(x,y), ...} 表示时刻 t 被占用的格子
+    - edge_occ[t] = {((x1,y1),(x2,y2)), ...} 表示在 t->t+1 期间占用的边（用于 swap/对向冲突）
+
+    约定：路径结束后列车停在最后一个位置直到 horizon。
+    """
+    vertex_occ = defaultdict(set)
+    edge_occ = defaultdict(set)
+
+    for p in paths:
+        if not p:
+            continue
+        # 把路径补齐到 horizon+1（避免越界，同时表示“到站后等待”）
+        padded = _clean_path(p, p[0], horizon)
+        last_t = min(horizon, len(padded) - 1)
+        for t in range(0, last_t + 1):
+            v = padded[t]
+            if v is not None:
+                vertex_occ[t].add(v)
+        for t in range(0, min(horizon - 1, len(padded) - 2) + 1):
+            a = padded[t]
+            b = padded[t + 1]
+            if a is not None and b is not None:
+                edge_occ[t].add((a, b))
+    return vertex_occ, edge_occ
+
 # use A* to find the path that is no conflict with the existing paths for a single agent
 # otherwise return the empty list
 def _plan_single_agent(start_pos: Tuple[int, int],
@@ -175,62 +209,74 @@ def _plan_single_agent(start_pos: Tuple[int, int],
     # return path
     # -
 
-    # define the open list as a priority queue
-    # the element is (f, g, x, y, dir, t, path)
-    start_state = (start_pos[0], start_pos[1], start_dir, 0)
-    open_heap: List[Tuple[int, int, int, int, int, List[Tuple[int, int]]]] = []
-    # define the start path
+    # MOD: 性能优化（关键）
+    # 1) 使用 reservation table 做 O(1) 冲突检测（避免每次都遍历所有 occupied_paths）
+    # 2) 使用加权 A*（w>1）更偏向启发式，通常更快得到可行/较优解
+    # 3) 加入节点扩展上限，确保单个 agent 不会拖垮整场 2 小时预算
+    vertex_occ, edge_occ = _build_reservations(occupied_paths, max_timestep)
+
+    WEIGHT = 1.35  # MOD: 加权 A* 系数（越大越快但越不最优）
+    MAX_EXPAND = 45000  # MOD: 单个 agent 的最大扩展次数（控时用）
+    expanded = 0
+
+    def fast_conflict(a: Tuple[int, int], b: Tuple[int, int], t: int) -> bool:
+        # 顶点冲突：t+1 时刻 b 被占用
+        if b in vertex_occ.get(t + 1, ()):
+            return True
+        # 边冲突：对向交换（别人走 b->a，而我走 a->b）
+        if (b, a) in edge_occ.get(t, ()):
+            return True
+        return False
+
+    # open 堆元素：(f, g, x, y, dir, t, path)
+    open_heap: List[Tuple[float, int, int, int, int, int, List[Tuple[int, int]]]] = []
     start_path = [start_pos]
-    start_h = _manhattan(start_pos, target)
-    heapq.heappush(open_heap, (start_h, 0, start_pos[0], start_pos[1], start_dir, 0, start_path))
+    heapq.heappush(
+        open_heap,
+        (WEIGHT * _manhattan(start_pos, target), 0, start_pos[0], start_pos[1], start_dir, 0, start_path),
+    )
 
     visited = set()
-    # while the open list is not empty, pop the state with the smallest f value
     while open_heap:
         f, g, x, y, d, t, path = heapq.heappop(open_heap)
-        state_key = (x, y, d, t)
-        # if the state is in the visited list, continue
-        if state_key in visited:
+        key = (x, y, d, t)
+        if key in visited:
             continue
-        visited.add(state_key)
-        # if the state is the goal, return the path
+        visited.add(key)
+
+        expanded += 1
+        if expanded > MAX_EXPAND:
+            break
+
         if (x, y) == target:
             return path
-        # if the time is greater than the max timestep, continue
         if t >= max_timestep:
             continue
-        # get the current position
-        current = (x, y)
 
-        # check the conflict of the next position is wait action
-        stay = current
-        if not _has_conflict(current, stay, t, occupied_paths):
-            next_state = (stay[0], stay[1], d, t + 1)
-            if next_state not in visited:
-                new_g = g + 1
-                new_h = _manhattan(stay, target)
-                heapq.heappush(
-                    open_heap,
-                    (new_g + new_h, new_g, stay[0], stay[1], d, t + 1, path + [stay]),
-                )
+        cur = (x, y)
 
-        # check the conflict of the next position is move action
+        # 1) wait
+        if not fast_conflict(cur, cur, t):
+            nk = (x, y, d, t + 1)
+            if nk not in visited:
+                ng = g + 1
+                h = _manhattan(cur, target)
+                heapq.heappush(open_heap, (ng + WEIGHT * h, ng, x, y, d, t + 1, path + [cur]))
+
+        # 2) move along rail
         transitions = rail.get_transitions(x, y, d)
-        for action in range(len(transitions)):
-            if not transitions[action]:
+        for nd in range(len(transitions)):
+            if not transitions[nd]:
                 continue
-            nxt = _advance(current, action)
-            if _has_conflict(current, nxt, t, occupied_paths):
+            nxt = _advance(cur, nd)
+            if fast_conflict(cur, nxt, t):
                 continue
-            next_state = (nxt[0], nxt[1], action, t + 1)
-            if next_state in visited:
+            nk = (nxt[0], nxt[1], nd, t + 1)
+            if nk in visited:
                 continue
-            new_g = g + 1
-            new_h = _manhattan(nxt, target)
-            heapq.heappush(
-                open_heap,
-                (new_g + new_h, new_g, nxt[0], nxt[1], action, t + 1, path + [nxt]),
-            )
+            ng = g + 1
+            h = _manhattan(nxt, target)
+            heapq.heappush(open_heap, (ng + WEIGHT * h, ng, nxt[0], nxt[1], nd, t + 1, path + [nxt]))
 
     # failed to find the path, return the empty list
     return []
