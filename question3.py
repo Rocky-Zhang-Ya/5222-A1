@@ -215,8 +215,8 @@ def _plan_single_agent(start_pos: Tuple[int, int],
     # 3) 加入节点扩展上限，确保单个 agent 不会拖垮整场 2 小时预算
     vertex_occ, edge_occ = _build_reservations(occupied_paths, max_timestep)
 
-    WEIGHT = 1.35  # MOD: 加权 A* 系数（越大越快但越不最优）
-    MAX_EXPAND = 45000  # MOD: 单个 agent 的最大扩展次数（控时用）
+    WEIGHT = 1.6  # MOD2: 更强贪心以加速（牺牲部分最优性换取速度）
+    MAX_EXPAND = 12000  # MOD2: 更严格的扩展上限，避免极端场景拖慢整轮评测
     expanded = 0
 
     def fast_conflict(a: Tuple[int, int], b: Tuple[int, int], t: int) -> bool:
@@ -228,28 +228,40 @@ def _plan_single_agent(start_pos: Tuple[int, int],
             return True
         return False
 
-    # open 堆元素：(f, g, x, y, dir, t, path)
-    open_heap: List[Tuple[float, int, int, int, int, int, List[Tuple[int, int]]]] = []
-    start_path = [start_pos]
-    heapq.heappush(
-        open_heap,
-        (WEIGHT * _manhattan(start_pos, target), 0, start_pos[0], start_pos[1], start_dir, 0, start_path),
-    )
+    # MOD2: 性能关键优化
+    # 不在堆里携带整条 path（每次 push 都复制 list 会极慢且耗内存）。
+    # 改为记录 parent 指针，终点时回溯重建路径。
+    #
+    # open 堆元素：(f, g, x, y, dir, t)
+    open_heap: List[Tuple[float, int, int, int, int, int]] = []
+    start_key = (start_pos[0], start_pos[1], start_dir, 0)
+    heapq.heappush(open_heap, (WEIGHT * _manhattan(start_pos, target), 0, start_pos[0], start_pos[1], start_dir, 0))
 
-    visited = set()
+    parent = {}  # child_key -> parent_key
+    best_g = {start_key: 0}  # key -> best known g
+
     while open_heap:
-        f, g, x, y, d, t, path = heapq.heappop(open_heap)
+        f, g, x, y, d, t = heapq.heappop(open_heap)
         key = (x, y, d, t)
-        if key in visited:
+        # 如果这个弹出的状态不是当前最优 g，则跳过（避免重复扩展）
+        if best_g.get(key, 10**18) != g:
             continue
-        visited.add(key)
 
         expanded += 1
         if expanded > MAX_EXPAND:
             break
 
         if (x, y) == target:
-            return path
+            # 回溯重建路径（按时间步顺序的 (x,y) 列表）
+            rev = []
+            cur = key
+            while True:
+                rev.append((cur[0], cur[1]))
+                if cur == start_key:
+                    break
+                cur = parent[cur]
+            rev.reverse()
+            return rev
         if t >= max_timestep:
             continue
 
@@ -258,10 +270,12 @@ def _plan_single_agent(start_pos: Tuple[int, int],
         # 1) wait
         if not fast_conflict(cur, cur, t):
             nk = (x, y, d, t + 1)
-            if nk not in visited:
-                ng = g + 1
+            ng = g + 1
+            if ng < best_g.get(nk, 10**18):
+                best_g[nk] = ng
+                parent[nk] = key
                 h = _manhattan(cur, target)
-                heapq.heappush(open_heap, (ng + WEIGHT * h, ng, x, y, d, t + 1, path + [cur]))
+                heapq.heappush(open_heap, (ng + WEIGHT * h, ng, x, y, d, t + 1))
 
         # 2) move along rail
         transitions = rail.get_transitions(x, y, d)
@@ -272,11 +286,12 @@ def _plan_single_agent(start_pos: Tuple[int, int],
             if fast_conflict(cur, nxt, t):
                 continue
             nk = (nxt[0], nxt[1], nd, t + 1)
-            if nk in visited:
-                continue
             ng = g + 1
-            h = _manhattan(nxt, target)
-            heapq.heappush(open_heap, (ng + WEIGHT * h, ng, nxt[0], nxt[1], nd, t + 1, path + [nxt]))
+            if ng < best_g.get(nk, 10**18):
+                best_g[nk] = ng
+                parent[nk] = key
+                h = _manhattan(nxt, target)
+                heapq.heappush(open_heap, (ng + WEIGHT * h, ng, nxt[0], nxt[1], nd, t + 1))
 
     # failed to find the path, return the empty list
     return []
