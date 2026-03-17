@@ -282,6 +282,10 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
 
 
 # replan the path for the agents that are affected by the malfunction or failure
+# for the agents that are not affected by the malfunction or failure, keep the original path
+# replan the path for the agents that are affected by the malfunction or failure
+# the agent is still in the malfunction period, wait at the current position for extra_wait steps
+# then add to the new path
 def replan(
     agents: List[EnvAgent],
     rail: GridTransitionMap,
@@ -291,15 +295,6 @@ def replan(
     new_malfunction_agents: List[int],
     failed_agents: List[int],
 ):
-    """
-    处理故障与执行失败：
-    - 对未受影响的 agent：保留原路径；
-    - 对 new_malfunction_agents / failed_agents：从 current_timestep 之后重新规划；
-    - 若 agent 仍在故障期内，则先在当前位置等待若干步，再接上新路径。
-
-    这样既尽量保持已完成的计划，又在局部调整中减少 penalty 和 failed_agents，
-    进而压低 p_score = (completed_agents_SIC + penalty + T_max * failed_agents)/total_agents。
-    """
 
     agent_count = len(agents)
     # copy the existing_paths to the new_paths, avoid directly modifying the existing_paths
@@ -351,9 +346,9 @@ def replan(
             new_paths[aid] = prefix + wait_tail
             continue
 
-        # 规划阶段需要考虑的占用路径：
-        # - 所有未受影响 agent 的完整路径（fixed_prefix）
-        # - 之前已经重规划好的受影响 agent 的新路径（逐步加入 new_paths）
+        # the constraints for the replanning
+        #  the full path of the agents that are not affected by the malfunction or failure (fixed_prefix)
+        #  the new path of the agents that are affected by the malfunction or failure (gradually added to new_paths)
         constraints: List[List[Tuple[int, int]]] = list(fixed_prefix)
         for other_id in affected:
             # skip the current agent
