@@ -1,7 +1,7 @@
 
 from lib_piglet.utils.tools import eprint
 from typing import List, Tuple
-import glob, os, sys,time,json
+import glob, os, sys, time, json, heapq
 
 #import necessary modules that this python scripts need.
 try:
@@ -37,68 +37,236 @@ test = 0
 # Hint, you could use some global variables to reuse many resources across get_path/replan frunction calls.
 #########################
 
+# use manhattan distance as the heuristic
+def _manhattan(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+# according to the direction, return the next position
+def _advance(pos: Tuple[int, int], heading: int) -> Tuple[int, int]:
+    
+    x, y = pos
+    if heading == Directions.NORTH:
+        return x - 1, y
+    if heading == Directions.EAST:
+        return x, y + 1
+    if heading == Directions.SOUTH:
+        return x + 1, y
+    # 默认 WEST
+    return x, y - 1
+
+# according to the time, return the position of the agent at the time
+def _path_position(path: List[Tuple[int, int]], t: int) -> Tuple[int, int]:
+    
+    # if the path is empty, return None
+    if not path:
+        return None
+    if t < len(path):
+        return path[t]
+    return path[-1]
+
+# normalize/clean the path
+def _clean_path(path: List[Tuple[int, int]], fallback_start: Tuple[int, int], horizon: int) -> List[Tuple[int, int]]:
+    
+    # if the path is empty, return the fallback start that is the start position
+    # if the path is not empty, no solution, return the fallback start that is the start position
+    # clean the path by replacing the None with the last position, waiting at the last position
+    # in order to avoid the TypeError: 'NoneType' object is not subscriptable.
+
+    # horizon is the max timestep 
+  
+
+
+    if path is None or len(path) == 0:
+        path = [fallback_start]
+    cleaned: List[Tuple[int, int]] = []
+    last = fallback_start
+    # clean the path by replacing the None with the last position
+    for p in path:
+        if p is None:
+            cleaned.append(last)
+        else:
+            cleaned.append(p)
+            last = p
+    # if the path is not long enough, extend the path with the last position
+    if len(cleaned) < horizon + 1:
+        cleaned.extend([cleaned[-1]] * (horizon + 1 - len(cleaned)))
+    return cleaned
+
+
+
+# check if the next position is conflict with the existing paths
+# if the next position is conflict with the existing paths, return True
+# detect two types of conflicts: same position conflict and opposite conflict
+# candidate_from is the current position
+# candidate_to is the next position
+def _has_conflict(
+    candidate_from: Tuple[int, int],
+    candidate_to: Tuple[int, int],
+    t: int,
+    fixed_paths: List[List[Tuple[int, int]]],
+) -> bool:
+   
+    for p in fixed_paths:
+        if not p:
+            continue
+        other_t = _path_position(p, t)
+        other_t1 = _path_position(p, t + 1)
+        # same position conflict
+        if other_t1 is not None and other_t1 == candidate_to:
+            return True
+        # opposite conflict
+        if (
+            other_t is not None
+            and other_t1 is not None
+            and other_t == candidate_to
+            and other_t1 == candidate_from
+        ):
+            return True
+    return False
+
+# use A* to find the path that is no conflict with the existing paths for a single agent
+# otherwise return the empty list
+def _plan_single_agent(start_pos: Tuple[int, int],
+                       start_dir: int,
+                       target: Tuple[int, int],
+                       rail: GridTransitionMap,
+                       occupied_paths: List[List[Tuple[int, int]]],
+                       max_timestep: int) -> List[Tuple[int, int]]:
+
+
+    # only follow the first transition, keep the comment as required
+
+    # path = []
+    # loc = start_pos
+    # direction = start_dir
+    # for t in range(0, int(max_timestep / 10)):
+    #     path.append(loc)
+    #     if loc == target:
+    #         break
+    #     valid_transitions = rail.get_transitions(loc[0], loc[1], direction)
+    #     for i in range(0, len(valid_transitions)):
+    #         if valid_transitions[i]:
+    #             new_x, new_y = loc[0], loc[1]
+    #             action = i
+    #             if action == Directions.NORTH:
+    #                 new_x -= 1
+    #             elif action == Directions.EAST:
+    #                 new_y += 1
+    #             elif action == Directions.SOUTH:
+    #                 new_x += 1
+    #             elif action == Directions.WEST:
+    #                 new_y -= 1
+    #             conflict = False
+    #             for p in occupied_paths:
+    #                 if t + 1 < len(p) and p[t + 1] == (new_x, new_y):
+    #                     conflict = True
+    #                 if (
+    #                     t + 1 < len(p)
+    #                     and p[t + 1] == (loc[0], loc[1])
+    #                     and p[t] == (new_x, new_y)
+    #                 ):
+    #                     conflict = True
+    #             if conflict:
+    #                 continue
+    #             loc = (new_x, new_y)
+    #             direction = action
+    #             break
+    # return path
+    # -
+
+    # define the open list as a priority queue
+    # the element is (f, g, x, y, dir, t, path)
+    start_state = (start_pos[0], start_pos[1], start_dir, 0)
+    open_heap: List[Tuple[int, int, int, int, int, List[Tuple[int, int]]]] = []
+    # define the start path
+    start_path = [start_pos]
+    start_h = _manhattan(start_pos, target)
+    heapq.heappush(open_heap, (start_h, 0, start_pos[0], start_pos[1], start_dir, 0, start_path))
+
+    visited = set()
+    # while the open list is not empty, pop the state with the smallest f value
+    while open_heap:
+        f, g, x, y, d, t, path = heapq.heappop(open_heap)
+        state_key = (x, y, d, t)
+        # if the state is in the visited list, continue
+        if state_key in visited:
+            continue
+        visited.add(state_key)
+        # if the state is the goal, return the path
+        if (x, y) == target:
+            return path
+        # if the time is greater than the max timestep, continue
+        if t >= max_timestep:
+            continue
+        # get the current position
+        current = (x, y)
+
+        # check the conflict of the next position is wait action
+        stay = current
+        if not _has_conflict(current, stay, t, occupied_paths):
+            next_state = (stay[0], stay[1], d, t + 1)
+            if next_state not in visited:
+                new_g = g + 1
+                new_h = _manhattan(stay, target)
+                heapq.heappush(
+                    open_heap,
+                    (new_g + new_h, new_g, stay[0], stay[1], d, t + 1, path + [stay]),
+                )
+
+        # check the conflict of the next position is move action
+        transitions = rail.get_transitions(x, y, d)
+        for action in range(len(transitions)):
+            if not transitions[action]:
+                continue
+            nxt = _advance(current, action)
+            if _has_conflict(current, nxt, t, occupied_paths):
+                continue
+            next_state = (nxt[0], nxt[1], action, t + 1)
+            if next_state in visited:
+                continue
+            new_g = g + 1
+            new_h = _manhattan(nxt, target)
+            heapq.heappush(
+                open_heap,
+                (new_g + new_h, new_g, nxt[0], nxt[1], action, t + 1, path + [nxt]),
+            )
+
+    # failed to find the path, return the empty list
+    return []
+
 
 # This function return a list of location tuple as the solution.
 # @param env The flatland railway environment
 # @param agents A list of EnvAgent.
 # @param max_timestep The max timestep of this episode.
 # @return path A list of (x,y) tuple.
-def get_path(agents: List[EnvAgent],rail: GridTransitionMap, max_timestep: int):
-    ############
-    # Below is an dummy path finding implementation,
-    # which always choose the first available transition of current state.
-    #
-    # Replace these with your implementation and return a list of paths. Each path is a list of (x,y) tuple as your plan.
-    # Your plan should avoid conflicts with each other.
-    ############
-
-    # initialize path list
-    path_all = []
-
-    # for each agent in env
-    for agent_id in range(0,len(agents)):
-        path = []
-        loc = agents[agent_id].initial_position
-        direction = agents[agent_id].initial_direction
 
 
-        for t in range(0, int(max_timestep/10)):
-            # add loc to path list
-            path.append(loc)
-            if loc == agents[agent_id].target:
-                break
+# get the all paths for all agents by calling the _plan_single_agent function for each agent
+def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
+    # according to the agent_id, call the _plan_single_agent function for each agent；
+    # after planning one agent, add its path to the occupied_paths, so that the subsequent agents can avoid these paths；
 
-            # get available transitions from Rail_Env object.
-            valid_transitions = rail.get_transitions(loc[0],loc[1],direction)
-            for i in range(0,len(valid_transitions)):
-                if valid_transitions[i]:
-                    new_x=loc[0]
-                    new_y=loc[1]
-                    action = i
-                    if action == Directions.NORTH:
-                        new_x -= 1
-                    elif action == Directions.EAST:
-                        new_y += 1
-                    elif action == Directions.SOUTH:
-                        new_x += 1
-                    elif action == Directions.WEST:
-                        new_y -= 1
+    all_paths: List[List[Tuple[int, int]]] = []
+    occupied: List[List[Tuple[int, int]]] = []
 
-                    conflict = False
-                    for p in path_all:
-                        if t+1 < len(p) and p[t+1] == (new_x,new_y):
-                            conflict = True
-                        if t+1 < len(p) and p[t+1] ==(loc[0],loc[1]) and  p[t] ==(new_x,new_y):
-                            conflict = True
-                    if conflict:
-                        continue
+    for idx, ag in enumerate(agents):
+        start = ag.initial_position
+        goal = ag.target
+        if start is None or goal is None:
+            # if the agent is not available, return the empty list
+            all_paths.append([])
+            occupied.append([])
+            continue
+        # plan the path for the agent
+        planned = _plan_single_agent(start, ag.initial_direction, goal, rail, occupied, max_timestep)
+        # clean the path by replacing the None with the last position
+        planned = _clean_path(planned, start, max_timestep)
+        all_paths.append(planned)
+        occupied.append(planned)
 
-                    loc = (new_x,new_y)
-                    direction = action
-                    break
-        path_all.append(path)
-
-    return path_all
+    return all_paths
 
 # This function return a list of location tuple as the solution.
 # @param rail The flatland railway GridTransitionMap
@@ -109,10 +277,117 @@ def get_path(agents: List[EnvAgent],rail: GridTransitionMap, max_timestep: int):
 # @param new_malfunction_agents  The id of agents have new malfunction happened at current time step (Does not include agents already have malfunciton in past timesteps)
 # @param failed_agents  The id of agents failed to reach the location on its path at current timestep.
 # @return path_all  Return paths that locaitons from current_timestp is updated to handle malfunctions and failed execuations.
-def replan(agents: List[EnvAgent],rail: GridTransitionMap,  current_timestep: int, existing_paths: List[Tuple], max_timestep:int, new_malfunction_agents: List[int], failed_agents: List[int]):
-    if debug:
-        print("Replan function not implemented yet!",file=sys.stderr)
-    return existing_paths
+
+
+
+
+# replan the path for the agents that are affected by the malfunction or failure
+def replan(
+    agents: List[EnvAgent],
+    rail: GridTransitionMap,
+    current_timestep: int,
+    existing_paths: List[List[Tuple[int, int]]],
+    max_timestep: int,
+    new_malfunction_agents: List[int],
+    failed_agents: List[int],
+):
+    """
+    处理故障与执行失败：
+    - 对未受影响的 agent：保留原路径；
+    - 对 new_malfunction_agents / failed_agents：从 current_timestep 之后重新规划；
+    - 若 agent 仍在故障期内，则先在当前位置等待若干步，再接上新路径。
+
+    这样既尽量保持已完成的计划，又在局部调整中减少 penalty 和 failed_agents，
+    进而压低 p_score = (completed_agents_SIC + penalty + T_max * failed_agents)/total_agents。
+    """
+
+    agent_count = len(agents)
+    # copy the existing_paths to the new_paths, avoid directly modifying the existing_paths
+    new_paths: List[List[Tuple[int, int]]] = [list(p) for p in existing_paths]
+    # get the agents id that are affected by the malfunction or failure
+    affected = set(new_malfunction_agents) | set(failed_agents)
+
+    # fix the prefix path for the agents that are not affected by the malfunction or failure
+    fixed_prefix: List[List[Tuple[int, int]]] = []
+    for aid in range(agent_count):
+        if aid not in affected:
+            fixed_prefix.append(existing_paths[aid])
+
+    # for each affected agent, replan the path
+    for aid in affected:
+        agent = agents[aid]
+        old_path = existing_paths[aid] if aid < len(existing_paths) else []
+
+        # no history path or failed before current_timestep, replan from the initial_position
+        if not old_path or current_timestep >= len(old_path):
+            current_pos = agent.position or agent.initial_position
+        else:
+            current_pos = old_path[current_timestep]
+
+        if current_pos is None or agent.target is None:
+            new_paths[aid] = old_path
+            continue
+
+        # if the malfunction_data["malfunction"] > 0, must wait at the current position for extra_wait steps
+        extra_wait = 0
+        mal_data = getattr(agent, "malfunction_data", None)
+        if isinstance(mal_data, dict):
+            extra_wait = max(0, int(mal_data.get("malfunction", 0)))
+
+        # keep the prefix path of the current timestep
+        prefix = old_path[: current_timestep + 1] if old_path else [current_pos]
+
+        # insert the extra wait steps at the end of the prefix path
+        wait_tail: List[Tuple[int, int]] = []
+        if extra_wait > 0:
+            last = prefix[-1]
+            for _ in range(extra_wait):
+                wait_tail.append(last)
+
+        # the remaining budget for the replanning: cannot exceed max_timestep
+        remaining_budget = max_timestep - (current_timestep + extra_wait)
+        if remaining_budget <= 0:
+            # no time to replan, only wait at the current position
+            new_paths[aid] = prefix + wait_tail
+            continue
+
+        # 规划阶段需要考虑的占用路径：
+        # - 所有未受影响 agent 的完整路径（fixed_prefix）
+        # - 之前已经重规划好的受影响 agent 的新路径（逐步加入 new_paths）
+        constraints: List[List[Tuple[int, int]]] = list(fixed_prefix)
+        for other_id in affected:
+            # skip the current agent
+            if other_id == aid:
+                continue
+            # id < len(new_paths) means the agent has been replanning
+            # add the path of the other agent to the constraints
+            if other_id < len(new_paths):
+                constraints.append(new_paths[other_id])
+
+        # get the suffix path from the current position
+        suffix = _plan_single_agent(
+            prefix[-1],  # the current position
+            agent.direction or agent.initial_direction,
+            agent.target,
+            rail,
+            constraints,
+            remaining_budget,
+        )
+
+        completed_path = prefix + wait_tail + suffix
+        new_paths[aid] = _clean_path(completed_path, prefix[0], max_timestep)
+
+    # for the agents that are not affected by the malfunction or failure, also do the padding: the old path may be shorter than max_timestep
+    for aid in range(agent_count):
+        if aid in affected:
+            continue
+        start0 = agents[aid].initial_position
+        if start0 is None:
+            # avoid crashing
+            start0 = (0, 0)
+        new_paths[aid] = _clean_path(new_paths[aid], start0, max_timestep)
+
+    return new_paths
 
 
 #####################################################################
