@@ -17,10 +17,11 @@ except Exception as e:
 # Debugger and visualizer options
 #########################
 debug = False
-visualizer = True
-test_single_instance = True
-level = 3
+visualizer = False
+test_single_instance = False
+level = 0
 test = 0
+
 
 #########################
 # Reimplementing the content in get_path() function and replan() function.
@@ -162,43 +163,28 @@ def _h(rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
 # Reservation Table（增量更新）
 # ======================================================================
 
-def _reserve(v_occ, e_occ, parked, path: List[Position], horizon: int, goal: Position = None):
+def _reserve(v_occ, e_occ, path: List[Position], horizon: int, goal: Position = None):
     """把一条路径写入顶点/边占用表（增量）。
-    parked: dict，pos -> 最早停靠时间，用于标记 agent 到达 goal 后永久占据。
+    agent 到达 goal 后视为从地图消失，后续 timestep 不写入占用。
     """
     if not path:
         return
-    # 找到 agent 首次到达 goal 并不再移动的时刻
-    final_pos = None
-    park_time = None
-    for t_idx in range(len(path) - 1, -1, -1):
-        if path[t_idx] is not None:
-            final_pos = path[t_idx]
-            break
-    if final_pos is not None:
+    # 找到 agent 首次到达 goal 的时刻，之后不再占用
+    arrive_t = len(path)
+    if goal is not None:
         for t_idx in range(len(path)):
-            if path[t_idx] == final_pos:
-                all_same = True
-                for t2 in range(t_idx, len(path)):
-                    if path[t2] != final_pos:
-                        all_same = False
-                        break
-                if all_same:
-                    park_time = t_idx
-                    break
+            if path[t_idx] == goal:
+                arrive_t = t_idx + 1
+                break
 
-    for t in range(len(path)):
+    for t in range(min(arrive_t, len(path))):
         v = path[t]
         if v is not None:
             v_occ[t].add(v)
-    for t in range(len(path) - 1):
+    for t in range(min(arrive_t, len(path)) - 1):
         a, b = path[t], path[t + 1]
         if a is not None and b is not None and a != b:
             e_occ[t].add((a, b))
-
-    if final_pos is not None and park_time is not None:
-        if final_pos not in parked or park_time < parked[final_pos]:
-            parked[final_pos] = park_time
 
 # ======================================================================
 # 核心：单车时空 A*（加权，父指针回溯，状态上限）
@@ -211,15 +197,15 @@ def _plan_one(
     goal: Position,
     v_occ,
     e_occ,
-    parked,
     max_t: int,
+    t_offset: int = 0,
     _agent_id: int = -1,
 ) -> List[Position]:
     """
     全时域单车 A*，使用 reservation table 做 O(1) 冲突检测。
-    - 加权 A*（WEIGHT > 1）+ 父指针回溯（不在堆里存 path）
-    - MAX_EXPAND / MAX_STATES 双重上限，防止超时/爆内存
-    - 搜索时间窗 local_horizon 基于真实距离估计，避免盲目搜整个 episode
+    t_offset: 搜索起始的绝对时间（get_path 为 0，replan 为 current_timestep+extra_wait）
+              v_occ/e_occ 存的都是绝对时间，conflict 查询时 t -> t + t_offset
+    agent 到达 goal 后从地图消失，不占位。
     """
     _t_start = time.time()
     if goal is None:
@@ -236,15 +222,10 @@ def _plan_one(
     local_horizon = min(max_t, base_h * 5 + 100)
 
     def conflict(a: Position, b: Position, t: int) -> bool:
-        # 顶点冲突：t+1 时刻 b 被别人占据
-        if b in v_occ.get(t + 1, ()):
+        abs_t = t + t_offset
+        if b in v_occ.get(abs_t + 1, ()):
             return True
-        # 停靠冲突：b 被某个 agent 永久占据（t+1 >= 停靠时间）
-        pk_t = parked.get(b)
-        if pk_t is not None and t + 1 >= pk_t:
-            return True
-        # 边冲突（swap）：别人从 b->a 而我从 a->b
-        if (b, a) in e_occ.get(t, ()):
+        if (b, a) in e_occ.get(abs_t, ()):
             return True
         return False
 
@@ -283,7 +264,6 @@ def _plan_one(
 
         cur = (x, y)
 
-        # wait（轻微惩罚以减少不必要等待）
         if not conflict(cur, cur, t):
             nk = (x, y, d, t + 1)
             ng = g + 1
@@ -292,7 +272,6 @@ def _plan_one(
                 parent[nk] = key
                 heapq.heappush(open_q, (ng + WEIGHT * _h(rail, cur, d, goal) + 0.05, ng, x, y, d, t + 1))
 
-        # move
         tr = rail.get_transitions(x, y, d)
         for nd in range(len(tr)):
             if not tr[nd]:
@@ -323,7 +302,6 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     all_paths: List[List[Position]] = [[] for _ in range(n)]
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
-    parked: Dict = {}
 
     order = list(range(n))
     def _priority(aid):
@@ -336,7 +314,6 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     order.sort(key=_priority, reverse=True)
 
     _gp_start = time.time()
-    print(f"  [Q3] Planning order: {order}", file=sys.stderr)
     for idx, aid in enumerate(order):
         ag = agents[aid]
         s = ag.initial_position
@@ -346,19 +323,90 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             continue
 
         _r0 = time.time()
-        planned = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ, parked, max_timestep, _agent_id=aid)
+        planned = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ, max_timestep, _agent_id=aid)
         planned = _pad_path(planned, s, max_timestep)
         all_paths[aid] = planned
         _r1 = time.time()
-        _reserve(v_occ, e_occ, parked, planned, max_timestep, goal=g)
+        _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
         _r2 = time.time()
-
-        path_positions_t9 = planned[9] if len(planned) > 9 else None
-        if aid in (8, 20):
-            print(f"  [Q3] ** Agent {aid} planned at order #{idx}, pos@t9={path_positions_t9}, goal={g}, start={s}, path_len={len([p for p in planned if p != planned[-1]])}", file=sys.stderr)
 
         if _r2 - _r0 > 0.5:
             print(f"  [Q3] get_path #{idx}/{n} aid={aid}: plan={_r1-_r0:.3f}s reserve={_r2-_r1:.3f}s", file=sys.stderr)
+
+    # 验证 + 修复：快速检查路径冲突（只检查活跃时间段）
+    # 找到每个 agent 真正在移动的最后 timestep
+    active_end = 0
+    for aid in range(n):
+        p = all_paths[aid]
+        if not p or len(p) < 2:
+            continue
+        for t in range(len(p) - 1, 0, -1):
+            if p[t] != p[t - 1]:
+                active_end = max(active_end, t + 1)
+                break
+    check_horizon = min(active_end + 10, max_timestep + 1)
+
+    for repair_round in range(3):
+        conflict_agents = set()
+        first_conflict_t = -1
+        for t in range(check_horizon):
+            seen: Dict = {}
+            for aid in range(n):
+                p = all_paths[aid]
+                if not p or t >= len(p):
+                    continue
+                pos = p[t]
+                if pos is None:
+                    continue
+                if pos in seen:
+                    conflict_agents.add(aid)
+                    first_conflict_t = t
+                else:
+                    seen[pos] = aid
+            if conflict_agents:
+                break
+        if not conflict_agents:
+            for t in range(check_horizon - 1):
+                edges: Dict = {}
+                for aid in range(n):
+                    p = all_paths[aid]
+                    if not p or t + 1 >= len(p):
+                        continue
+                    a, b = p[t], p[t + 1]
+                    if a is None or b is None or a == b:
+                        continue
+                    rev = (b, a)
+                    if rev in edges:
+                        conflict_agents.add(aid)
+                        first_conflict_t = t
+                        break
+                    edges[(a, b)] = aid
+                if conflict_agents:
+                    break
+
+        if not conflict_agents:
+            break
+
+        print(f"  [Q3] Repair round {repair_round}: fixing {len(conflict_agents)} agents: {sorted(conflict_agents)}", file=sys.stderr)
+        for aid in sorted(conflict_agents):
+            v2 = defaultdict(set)
+            e2 = defaultdict(set)
+            for other in range(n):
+                if other != aid and all_paths[other]:
+                    _reserve(v2, e2, all_paths[other], max_timestep, goal=agents[other].target)
+
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            if s is None or g is None:
+                continue
+            replanned = _plan_one(rail, s, ag.initial_direction, g, v2, e2, max_timestep, _agent_id=aid)
+            all_paths[aid] = _pad_path(replanned, s, max_timestep)
+
+        v_occ.clear()
+        e_occ.clear()
+        for aid in range(n):
+            if all_paths[aid]:
+                _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=agents[aid].target)
 
     _gp_total = time.time() - _gp_start
     print(f"  [Q3] get_path TOTAL: {_gp_total:.2f}s  agents={n}  max_t={max_timestep}", file=sys.stderr)
@@ -389,11 +437,10 @@ def replan(
 
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
-    parked: Dict = {}
     for aid in range(n):
         if aid not in affected:
             g = agents[aid].target
-            _reserve(v_occ, e_occ, parked, existing_paths[aid], max_timestep, goal=g)
+            _reserve(v_occ, e_occ, existing_paths[aid], max_timestep, goal=g)
 
     order = sorted(
         affected,
@@ -408,13 +455,27 @@ def replan(
         ag = agents[aid]
         old = existing_paths[aid] if aid < len(existing_paths) else []
 
-        if not old or current_timestep >= len(old):
-            cur_pos = ag.position or ag.initial_position
-        else:
-            cur_pos = old[current_timestep]
-
-        if cur_pos is None or ag.target is None:
+        # 已到达目标的 agent 不需要重规划（status==3 → removed from map）
+        status = getattr(ag, "status", None)
+        if status == 3:
             new_paths[aid] = _pad_path(old, ag.initial_position or (0, 0), max_timestep)
+            continue
+
+        # 关键：使用 agent 的实际位置，而非规划中的位置
+        # 因为执行失败意味着 agent 没到规划位置，check_conflict 比较的是实际位置
+        actual_pos = ag.position
+        if actual_pos is None:
+            actual_pos = ag.initial_position
+
+        if actual_pos is None or ag.target is None:
+            new_paths[aid] = _pad_path(old, ag.initial_position or (0, 0), max_timestep)
+            continue
+
+        # 如果 agent 已经在目标位置，不需要规划
+        if actual_pos == ag.target:
+            prefix = old[: current_timestep] if old else []
+            prefix.append(actual_pos)
+            new_paths[aid] = _pad_path(prefix, actual_pos, max_timestep)
             continue
 
         extra_wait = 0
@@ -422,22 +483,31 @@ def replan(
         if isinstance(mal, dict):
             extra_wait = max(0, int(mal.get("malfunction", 0)))
 
-        prefix = old[: current_timestep + 1] if old else [cur_pos]
-        wait_tail = [prefix[-1]] * extra_wait
+        # 构建 prefix：保留历史路径到 current_timestep-1，最后一步用实际位置
+        if old and current_timestep > 0:
+            prefix = old[: current_timestep]
+            prefix.append(actual_pos)
+        else:
+            prefix = [actual_pos]
 
-        remaining = max_timestep - (current_timestep + extra_wait)
+        wait_tail = [actual_pos] * extra_wait
+
+        replan_start_t = current_timestep + extra_wait
+        remaining = max_timestep - replan_start_t
         if remaining <= 0:
-            new_paths[aid] = _pad_path(prefix + wait_tail, prefix[0], max_timestep)
-            _reserve(v_occ, e_occ, parked, new_paths[aid], max_timestep, goal=ag.target)
+            new_paths[aid] = _pad_path(prefix + wait_tail, actual_pos, max_timestep)
+            _reserve(v_occ, e_occ, new_paths[aid], max_timestep, goal=ag.target)
             continue
 
         cur_dir = ag.direction if getattr(ag, "direction", None) is not None else ag.initial_direction
 
-        suffix = _plan_one(rail, prefix[-1], cur_dir, ag.target, v_occ, e_occ, parked, remaining, _agent_id=aid)
+        suffix = _plan_one(rail, actual_pos, cur_dir, ag.target,
+                           v_occ, e_occ,
+                           remaining, t_offset=replan_start_t, _agent_id=aid)
 
         stitched = prefix + wait_tail + suffix
-        new_paths[aid] = _pad_path(stitched, prefix[0], max_timestep)
-        _reserve(v_occ, e_occ, parked, new_paths[aid], max_timestep, goal=ag.target)
+        new_paths[aid] = _pad_path(stitched, actual_pos, max_timestep)
+        _reserve(v_occ, e_occ, new_paths[aid], max_timestep, goal=ag.target)
 
     # 未受影响 agent 也补齐
     for aid in range(n):
