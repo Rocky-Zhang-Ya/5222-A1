@@ -145,16 +145,16 @@ def get_path(start: tuple, start_direction: int, goal: tuple, rail: GridTransiti
 #########################
 # You should not modify codes below, unless you want to modify test_cases to test specific instance. You can read it know how we ran flatland environment.
 ########################
-# if __name__ == "__main__":
-#     if len(sys.argv) > 1:
-#         remote_evaluator(get_path,sys.argv)
-#     else:
-#         script_path = os.path.dirname(os.path.abspath(__file__))
-#         test_cases = glob.glob(os.path.join(script_path,"single_test_case/level*_test_*.pkl"))
-#         if test_single_instance:
-#             test_cases = glob.glob(os.path.join(script_path,"single_test_case/level{}_test_{}.pkl".format(level, test)))
-#         test_cases.sort()
-#         evaluator(get_path,test_cases,debug,visualizer,1)
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        remote_evaluator(get_path,sys.argv)
+    else:
+        script_path = os.path.dirname(os.path.abspath(__file__))
+        test_cases = glob.glob(os.path.join(script_path,"single_test_case/level*_test_*.pkl"))
+        if test_single_instance:
+            test_cases = glob.glob(os.path.join(script_path,"single_test_case/level{}_test_{}.pkl".format(level, test)))
+        test_cases.sort()
+        evaluator(get_path,test_cases,debug,visualizer,1)
 
 
 
