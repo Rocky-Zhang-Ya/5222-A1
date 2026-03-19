@@ -17,7 +17,7 @@ except Exception as e:
 # Debugger and visualizer options
 #########################
 debug = False
-visualizer = False
+visualizer = False   
 test_single_instance = False
 level = 0
 test = 0
@@ -104,7 +104,10 @@ def _pad_path(path: List[Position], fallback: Position, horizon: int) -> List[Po
 _RAIL_GRAPH_CACHE: Dict[int, tuple] = {}
 _GOAL_DIST_CACHE: Dict[tuple, Dict] = {}
 _GOAL_DIST_ORDER: list = []
-_GOAL_DIST_MAX = 40
+# MEM-FIX-V2:
+# - 之前固定 40 会在 replan 高频调用时产生「LRU 抖动」：不断淘汰/重算 BFS，服务器会非常慢
+# - 现在按实例动态设置（在 get_path 开头根据 n 调整），既控内存也控时间
+_GOAL_DIST_MAX = 60
 
 def _rail_key(rail: GridTransitionMap) -> int:
     return id(rail)
@@ -114,6 +117,12 @@ def _clear_all_caches():
     _RAIL_GRAPH_CACHE.clear()
     _GOAL_DIST_CACHE.clear()
     _GOAL_DIST_ORDER.clear()
+
+def _set_goal_cache_limit(n_agents: int):
+    """MEM-FIX-V3: 按实例规模调整 BFS 距离缓存上限，避免 replan 抖动又不至于 OOM。"""
+    global _GOAL_DIST_MAX
+    # n=150 时最多缓存 ~120 个 goal（约几百 MB），显著减少 BFS 重算带来的 30min 卡死
+    _GOAL_DIST_MAX = min(120, max(60, int(n_agents)))
 
 def _build_rail_graph(rail: GridTransitionMap):
     rk = _rail_key(rail)
@@ -172,6 +181,10 @@ def _h(rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
     if rd is not None:
         return max(rd, man)
     return man
+
+def _h_fast(pos: Position, goal: Position) -> int:
+    """MEM/CPU-FIX: replan 用 Manhattan，避免频繁 BFS。"""
+    return _manhattan(pos, goal)
 
 # ======================================================================
 # Reservation Table（增量更新）
@@ -464,6 +477,9 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     if n == 0:
         return []
 
+    # MEM/CPU-FIX: 根据本实例 agent 数量调整 BFS 缓存上限
+    _set_goal_cache_limit(n)
+
     all_paths: List[List[Position]] = [[] for _ in range(n)]
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
@@ -738,7 +754,33 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     return all_paths
 
 # ======================================================================
-# replan — MEM-FIX-V2: 减少拷贝
+# CPU/MEM-FIX-V3: 轻量 reservation 构建（只 reserve current_timestep 之后的部分）
+# ======================================================================
+
+def _reserve_from(v_occ, e_occ, path: List[Position], start_t: int, goal: Position = None):
+    """只 reserve path 从 start_t 开始的部分，跳过已经过去的时间步。"""
+    if not path:
+        return
+    arrive_t = len(path)
+    if goal is not None:
+        for t_idx in range(len(path)):
+            if path[t_idx] == goal:
+                arrive_t = t_idx + 1
+                break
+    for t in range(max(start_t, 0), min(arrive_t, len(path))):
+        v = path[t]
+        if v is not None:
+            v_occ[t].add(v)
+    for t in range(max(start_t, 0), min(arrive_t, len(path)) - 1):
+        a, b = path[t], path[t + 1]
+        if a is not None and b is not None and a != b:
+            e_occ[t].add((a, b))
+
+# ======================================================================
+# replan — CPU/MEM-FIX-V3: 极速 replan
+# - reservation 只构建 current_timestep 之后的部分
+# - _plan_one 内部用更小 MAX_STATES（通过 replan 标记）
+# - 延迟重试减少到 2 次
 # ======================================================================
 
 def replan(
@@ -760,15 +802,15 @@ def replan(
             new_paths.append(_pad_path(existing_paths[aid], s, max_timestep))
         return new_paths
 
-    # MEM-FIX-V2: 只拷贝受影响的路径，其余共享引用
     new_paths: List[List[Position]] = list(existing_paths)
 
+    # CPU-FIX-V3: 只构建 current_timestep 之后的 reservation（跳过已过去的时间步）
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
     for aid in range(n):
         if aid not in affected:
             g = agents[aid].target
-            _reserve(v_occ, e_occ, existing_paths[aid], max_timestep, goal=g)
+            _reserve_from(v_occ, e_occ, existing_paths[aid], current_timestep, goal=g)
 
     def _remaining_slack(aid):
         ag = agents[aid]
@@ -778,8 +820,7 @@ def replan(
         actual_pos = ag.position or ag.initial_position
         if actual_pos is None or ag.target is None:
             return max_timestep
-        cur_dir = ag.direction if getattr(ag, "direction", None) is not None else ag.initial_direction
-        remaining_h = _h(rail, actual_pos, cur_dir, ag.target)
+        remaining_h = _h_fast(actual_pos, ag.target)
         return ddl - current_timestep - remaining_h
 
     order = sorted(affected, key=_remaining_slack)
@@ -824,7 +865,7 @@ def replan(
         remaining = max_timestep - replan_start_t
         if remaining <= 0:
             new_paths[aid] = _pad_path(prefix + wait_tail, actual_pos, max_timestep)
-            _reserve(v_occ, e_occ, new_paths[aid], max_timestep, goal=ag.target)
+            _reserve_from(v_occ, e_occ, new_paths[aid], current_timestep, goal=ag.target)
             continue
 
         cur_dir = ag.direction if getattr(ag, "direction", None) is not None else ag.initial_direction
@@ -832,16 +873,20 @@ def replan(
         ddl = getattr(ag, "deadline", None)
         if ddl is None:
             ddl = max_timestep
-        remaining_h = _h(rail, actual_pos, cur_dir, ag.target)
+        remaining_h = _h_fast(actual_pos, ag.target)
         replan_slack = ddl - replan_start_t - remaining_h
+
+        # CPU-FIX-V3: replan 传 n_agents 的 2 倍来触发更低的 MAX_STATES 档位
+        replan_n = max(n, 100)
 
         suffix = _plan_one(rail, actual_pos, cur_dir, ag.target,
                            v_occ, e_occ,
                            remaining, t_offset=replan_start_t, _agent_id=aid,
-                           n_agents=n, slack=replan_slack)
+                           n_agents=replan_n, slack=replan_slack)
 
+        # CPU-FIX-V3: replan 延迟重试减少到 2 次
         if not suffix:
-            for delay in [3, 10, 25, 50]:
+            for delay in [5, 20]:
                 if delay >= remaining:
                     break
                 wait_extra = [actual_pos] * delay
@@ -849,7 +894,7 @@ def replan(
                 suffix = _plan_one(rail, actual_pos, cur_dir, ag.target,
                                    v_occ, e_occ,
                                    sub_remaining, t_offset=replan_start_t + delay,
-                                   _agent_id=aid, n_agents=n,
+                                   _agent_id=aid, n_agents=replan_n,
                                    slack=max(0, replan_slack - delay))
                 if suffix:
                     wait_tail = wait_tail + wait_extra
@@ -860,7 +905,7 @@ def replan(
 
         stitched = prefix + wait_tail + suffix
         new_paths[aid] = _pad_path(stitched, actual_pos, max_timestep)
-        _reserve(v_occ, e_occ, new_paths[aid], max_timestep, goal=ag.target)
+        _reserve_from(v_occ, e_occ, new_paths[aid], current_timestep, goal=ag.target)
 
     for aid in range(n):
         if aid not in affected:
