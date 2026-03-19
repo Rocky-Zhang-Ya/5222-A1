@@ -251,30 +251,30 @@ def _plan_one(
     if goal is None:
         return [start]
 
-    # MEM-FIX-V2: 根据 n_agents 分档控制
-    # 关键思路：n>=75 时每个 state ≈ 200 bytes（key+value+parent+heap entry）
-    # 15000 states ≈ 3MB，在 replan 高频调用下可控
+    # OPT-V4: 重新平衡 — 初始规划时给够搜索空间（路径质量决定 penalty 高低）
+    # replan 用 n_agents>=100 档位触发低 MAX_STATES（通过 replan_n）
+    # 内存估算：30000 states × 200 bytes ≈ 6MB/call，get_path 串行调用故同时只有 1 个
     if n_agents >= 100:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 15000, 20000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 12000, 18000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 35000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.3, 10000, 15000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.15, 20000, 30000
     elif n_agents >= 50:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 20000, 30000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 18000, 25000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 15000, 20000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 25000, 35000
     elif n_agents >= 30:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 50000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 60000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 40000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 20000, 35000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
     else:
         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
 
@@ -367,9 +367,9 @@ def _plan_with_delay(
     slack: int = 999,
     _agent_id: int = -1,
 ) -> List[Position]:
-    # MEM-FIX-V2: n>=75 时减少延迟尝试次数（每次调 _plan_one 都分配 states）
-    if n_agents >= 75:
-        delays = [3, 10, 30, 80]
+    # OPT-V4: 恢复更多延迟选项，初始规划时路径质量很重要
+    if n_agents >= 100:
+        delays = [3, 10, 30, 80, 150]
     else:
         delays = [3, 8, 15, 30, 60, 120, 200]
     for delay in delays:
@@ -540,12 +540,12 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
                 failed_set.discard(aid)
 
-    # ---- 方案D: blocker 交换 ----
-    if failed_set and (time.time() - gp_start) < 40:
-        swap_budget = min(len(failed_set), 15)
+    # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----
+    if failed_set and (time.time() - gp_start) < 50:
+        swap_budget = min(len(failed_set), 25)
         swap_tried = 0
         for aid in sorted(failed_set, key=lambda a: slacks[a]):
-            if swap_tried >= swap_budget or (time.time() - gp_start) > 45:
+            if swap_tried >= swap_budget or (time.time() - gp_start) > 55:
                 break
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
@@ -586,8 +586,8 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
                 all_paths[blocker] = old_blocker_path
 
-    # ---- 第三轮：反转顺序（只在小规模时）----
-    if failed_set and len(failed_set) <= 20 and n <= 50 and (time.time() - gp_start) < 50:
+    # ---- 第三轮：反转顺序 (OPT-V4: 放宽到 n<=100) ----
+    if failed_set and len(failed_set) <= 30 and n <= 100 and (time.time() - gp_start) < 60:
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
@@ -619,8 +619,8 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 all_paths[aid] = _pad_path([s], s, max_timestep)
                 _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
 
-    # ---- 方案C+F: 两阶段重搜 ----
-    phase2_budget = 20.0
+    # ---- 方案C+F: 两阶段重搜 (OPT-V4: 增加时间预算) ----
+    phase2_budget = 35.0
     phase2_start = time.time()
 
     late_agents = []
@@ -876,8 +876,9 @@ def replan(
         remaining_h = _h_fast(actual_pos, ag.target)
         replan_slack = ddl - replan_start_t - remaining_h
 
-        # CPU-FIX-V3: replan 传 n_agents 的 2 倍来触发更低的 MAX_STATES 档位
-        replan_n = max(n, 100)
+        # OPT-V4: replan 用 n_agents=150 触发 n>=100 档（MAX_EXPAND=30000）
+        # 但单次 replan 只规划少量 affected agents，内存可控
+        replan_n = 150
 
         suffix = _plan_one(rail, actual_pos, cur_dir, ag.target,
                            v_occ, e_occ,
