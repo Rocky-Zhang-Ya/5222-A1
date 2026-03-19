@@ -22,7 +22,6 @@ test_single_instance = False
 level = 0
 test = 0
 
-# MOD-V3: debug 日志开关
 _LOG = False
 
 #########################
@@ -99,6 +98,7 @@ def _pad_path(path: List[Position], fallback: Position, horizon: int) -> List[Po
 
 # ======================================================================
 # 轨道真实距离启发式（BFS 预计算 + 缓存）
+# MEM-FIX: 每个实例开始时清理缓存，避免跨实例累积
 # ======================================================================
 
 _RAIL_GRAPH_CACHE: Dict[int, tuple] = {}
@@ -106,6 +106,11 @@ _GOAL_DIST_CACHE: Dict[tuple, Dict] = {}
 
 def _rail_key(rail: GridTransitionMap) -> int:
     return id(rail)
+
+def _clear_all_caches():
+    """MEM-FIX: 清理所有全局缓存，防止跨实例内存累积。"""
+    _RAIL_GRAPH_CACHE.clear()
+    _GOAL_DIST_CACHE.clear()
 
 def _build_rail_graph(rail: GridTransitionMap):
     rk = _rail_key(rail)
@@ -181,8 +186,30 @@ def _reserve(v_occ, e_occ, path: List[Position], horizon: int, goal: Position = 
         if a is not None and b is not None and a != b:
             e_occ[t].add((a, b))
 
+def _unreserve(v_occ, e_occ, path: List[Position], goal: Position = None):
+    if not path:
+        return
+    arrive_t = len(path)
+    if goal is not None:
+        for t_idx in range(len(path)):
+            if path[t_idx] == goal:
+                arrive_t = t_idx + 1
+                break
+    for t in range(min(arrive_t, len(path))):
+        v = path[t]
+        if v is not None:
+            s = v_occ.get(t)
+            if s is not None:
+                s.discard(v)
+    for t in range(min(arrive_t, len(path)) - 1):
+        a, b = path[t], path[t + 1]
+        if a is not None and b is not None and a != b:
+            s = e_occ.get(t)
+            if s is not None:
+                s.discard((a, b))
+
 # ======================================================================
-# MOD-V3: 核心 A*（DDL 感知的 WEIGHT + horizon）
+# 核心 A*（follow 冲突检测 + 内存控制）
 # ======================================================================
 
 def _plan_one(
@@ -198,43 +225,39 @@ def _plan_one(
     n_agents: int = 0,
     slack: int = 999,
 ) -> List[Position]:
-    """
-    全时域单车 A*。
-    MOD-V3: 新增 slack 参数（DDL - h_val），控制 WEIGHT 和 horizon。
-    """
     if goal is None:
         return [start]
 
-    # MOD-V3 方案2: DDL 感知的 WEIGHT
-    # 紧急 agent（slack 小）用低 WEIGHT 找更短路径，降低 SIC
-    # 全面降低 WEIGHT 上限到 1.3，避免路径过长推高 SIC
+    # MEM-FIX: 大 level 降低 MAX_STATES 避免内存爆炸
+    # 150 agents: 每个 _plan_one 最多用 ~20000 states × ~120 bytes ≈ 2.4MB
+    # 150 agents × 多轮调用时 states 字典会被 GC，但峰值需要控制
     if n_agents >= 100:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 80000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 25000, 40000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 35000, 70000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 20000, 35000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.3, 30000, 60000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.3, 18000, 30000
     elif n_agents >= 30:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 100000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 70000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 45000, 90000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 35000, 60000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 40000, 80000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 30000, 50000
     else:
         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 100000
 
     base_h = _h(rail, start, start_dir, goal)
 
-    # MOD-V3 方案3: DDL 作为 local_horizon 参考
-    # 确保搜索至少覆盖到 deadline 附近
     deadline_horizon = t_offset + base_h + max(0, slack) + 20
     local_horizon = min(max_t, max(base_h * 5 + 100, deadline_horizon))
 
     def conflict(a: Position, b: Position, t: int) -> bool:
         abs_t = t + t_offset
         if b in v_occ.get(abs_t + 1, ()):
+            return True
+        if a != b and b in v_occ.get(abs_t, ()):
             return True
         if (b, a) in e_occ.get(abs_t, ()):
             return True
@@ -298,7 +321,7 @@ def _plan_one(
     return []
 
 # ======================================================================
-# MOD-V2: 延迟出发 A*（fail 时加 delay 重试，避免起点堵塞）
+# 延迟出发 A*
 # ======================================================================
 
 def _plan_with_delay(
@@ -313,7 +336,7 @@ def _plan_with_delay(
     slack: int = 999,
     _agent_id: int = -1,
 ) -> List[Position]:
-    for delay in [5, 15, 30, 60]:
+    for delay in [3, 8, 15, 30, 60, 120, 200]:
         if delay >= max_t:
             break
         wait_prefix = [start] * delay
@@ -326,11 +349,93 @@ def _plan_with_delay(
     return []
 
 # ======================================================================
-# MOD-V3: get_path — DDL 感知规划 + 两阶段优化
+# 贪心前进（fail agent fallback）
+# ======================================================================
+
+def _greedy_move(rail: GridTransitionMap, start: Position, start_dir: int,
+                 goal: Position, v_occ, e_occ, max_t: int,
+                 t_offset: int = 0) -> List[Position]:
+    path = [start]
+    pos = start
+    d = start_dir
+    for t in range(max_t):
+        if pos == goal:
+            break
+        abs_t = t + t_offset
+        best_nxt = None
+        best_nd = d
+        best_dist = 10**9
+        tr = rail.get_transitions(pos[0], pos[1], d)
+        for nd in range(len(tr)):
+            if not tr[nd]:
+                continue
+            nxt = _advance(pos, nd)
+            if nxt in v_occ.get(abs_t + 1, ()):
+                continue
+            if nxt in v_occ.get(abs_t, ()):
+                continue
+            if (nxt, pos) in e_occ.get(abs_t, ()):
+                continue
+            dist = _manhattan(nxt, goal)
+            if dist < best_dist:
+                best_dist = dist
+                best_nxt = nxt
+                best_nd = nd
+        if best_nxt is not None:
+            pos = best_nxt
+            d = best_nd
+        path.append(pos)
+    return path
+
+# ======================================================================
+# 找 blocker
+# ======================================================================
+
+def _find_blocker(aid: int, agents, all_paths, v_occ, rail, n: int):
+    ag = agents[aid]
+    s = ag.initial_position
+    if s is None:
+        return -1
+    d = ag.initial_direction
+    tr = rail.get_transitions(s[0], s[1], d)
+    neighbors = set()
+    neighbors.add(s)
+    for nd in range(len(tr)):
+        if tr[nd]:
+            neighbors.add(_advance(s, nd))
+    blocker_score: Dict[int, int] = defaultdict(int)
+    check_len = min(20, len(all_paths[0]) if all_paths[0] else 1)
+    for t in range(check_len):
+        for other in range(n):
+            if other == aid:
+                continue
+            p = all_paths[other]
+            if not p or t >= len(p):
+                continue
+            if p[t] in neighbors:
+                blocker_score[other] += 1
+    if not blocker_score:
+        return -1
+    return max(blocker_score, key=blocker_score.get)
+
+# ======================================================================
+# 辅助：计算路径到达时间
+# ======================================================================
+
+def _arrive_time(path: List[Position], goal: Position) -> int:
+    for t in range(len(path)):
+        if path[t] == goal:
+            return t
+    return -1
+
+# ======================================================================
+# get_path — 内存安全版本
 # ======================================================================
 
 def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
-    _GOAL_DIST_CACHE.clear()
+    # MEM-FIX: 清理所有缓存，避免跨实例累积
+    _clear_all_caches()
+    gp_start = time.time()
 
     n = len(agents)
     if n == 0:
@@ -340,7 +445,6 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
 
-    # 预计算每个 agent 的启发式距离和 DDL 余量
     h_vals = []
     deadlines = []
     slacks = []
@@ -357,56 +461,130 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             h_vals.append(hv)
             dl = ddl if ddl is not None else max_timestep
             deadlines.append(dl)
-            # MOD-V3 方案1: slack = DDL - 最短路径距离
             slacks.append(dl - hv)
 
-    # MOD-V3 方案1: 按 slack 从小到大排序（最紧急的先规划）
+    # ---- 第一轮：按 slack 从小到大 ----
     order = sorted(range(n), key=lambda a: slacks[a])
-
-    failed_agents = []
+    failed_set = set()
 
     for aid in order:
         ag = agents[aid]
-        s = ag.initial_position
-        g = ag.target
+        s, g = ag.initial_position, ag.target
         if s is None or g is None:
             all_paths[aid] = []
             continue
-
         planned = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ,
                             max_timestep, _agent_id=aid, n_agents=n,
                             slack=slacks[aid])
-
         if not planned:
-            failed_agents.append(aid)
+            failed_set.add(aid)
             all_paths[aid] = _pad_path([s], s, max_timestep)
             continue
-
         planned = _pad_path(planned, s, max_timestep)
         all_paths[aid] = planned
         _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
 
-    # 第二轮 — 对 fail 的 agent 尝试延迟出发
-    if failed_agents:
-        failed_agents.sort(key=lambda a: slacks[a])
-
-        for aid in failed_agents:
+    # ---- 第二轮：延迟出发 ----
+    if failed_set:
+        for aid in sorted(failed_set, key=lambda a: slacks[a]):
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
             if s is None or g is None:
                 continue
-
             planned = _plan_with_delay(rail, s, ag.initial_direction, g,
                                        v_occ, e_occ, max_timestep,
                                        n_agents=n, slack=slacks[aid],
                                        _agent_id=aid)
-
             if planned:
                 planned = _pad_path(planned, s, max_timestep)
                 all_paths[aid] = planned
                 _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
+                failed_set.discard(aid)
 
-    # MOD-V3 方案4: 两阶段 — 检查哪些 agent 会迟到，用 WEIGHT=1.0 重搜
+    # ---- 方案D: blocker 交换（时间+数量控制）----
+    if failed_set and (time.time() - gp_start) < 40:
+        swap_budget = min(len(failed_set), 20)
+        swap_tried = 0
+        for aid in sorted(failed_set, key=lambda a: slacks[a]):
+            if swap_tried >= swap_budget or (time.time() - gp_start) > 45:
+                break
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            if s is None or g is None:
+                continue
+            blocker = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
+            if blocker < 0 or blocker in failed_set:
+                continue
+            swap_tried += 1
+            old_blocker_path = all_paths[blocker]
+            bg = agents[blocker].target
+            _unreserve(v_occ, e_occ, old_blocker_path, goal=bg)
+            new_a = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ,
+                              max_timestep, _agent_id=aid, n_agents=n,
+                              slack=slacks[aid])
+            if not new_a:
+                _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
+                continue
+            new_a = _pad_path(new_a, s, max_timestep)
+            _reserve(v_occ, e_occ, new_a, max_timestep, goal=g)
+            bs = agents[blocker].initial_position
+            new_b = _plan_one(rail, bs, agents[blocker].initial_direction, bg,
+                              v_occ, e_occ, max_timestep, _agent_id=blocker,
+                              n_agents=n, slack=slacks[blocker])
+            if not new_b:
+                new_b = _plan_with_delay(rail, bs, agents[blocker].initial_direction, bg,
+                                         v_occ, e_occ, max_timestep, n_agents=n,
+                                         slack=slacks[blocker], _agent_id=blocker)
+            if new_b:
+                new_b = _pad_path(new_b, bs, max_timestep)
+                all_paths[aid] = new_a
+                all_paths[blocker] = new_b
+                _reserve(v_occ, e_occ, new_b, max_timestep, goal=bg)
+                failed_set.discard(aid)
+            else:
+                _unreserve(v_occ, e_occ, new_a, goal=g)
+                all_paths[aid] = _pad_path([s], s, max_timestep)
+                _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
+                all_paths[blocker] = old_blocker_path
+
+    # ---- 第三轮：反转顺序（MEM-FIX: 只在小规模时执行）----
+    if failed_set and len(failed_set) <= 25 and n <= 80 and (time.time() - gp_start) < 50:
+        involved = set(failed_set)
+        for aid in list(failed_set):
+            b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
+            if b >= 0:
+                involved.add(b)
+
+        # MEM-FIX: 复用全局 v_occ/e_occ，只移除 involved 的 reservation
+        for aid in involved:
+            _unreserve(v_occ, e_occ, all_paths[aid], goal=agents[aid].target)
+
+        reorder = sorted(involved, key=lambda a: slacks[a])
+        for aid in reorder:
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            if s is None or g is None:
+                continue
+            p = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ,
+                          max_timestep, _agent_id=aid, n_agents=n,
+                          slack=slacks[aid])
+            if not p:
+                p = _plan_with_delay(rail, s, ag.initial_direction, g,
+                                     v_occ, e_occ, max_timestep, n_agents=n,
+                                     slack=slacks[aid], _agent_id=aid)
+            if p:
+                p = _pad_path(p, s, max_timestep)
+                all_paths[aid] = p
+                _reserve(v_occ, e_occ, p, max_timestep, goal=g)
+                failed_set.discard(aid)
+            else:
+                all_paths[aid] = _pad_path([s], s, max_timestep)
+                _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
+
+    # ---- 方案C+F: 两阶段重搜（时间预算，只重搜接近迟到的）----
+    phase2_budget = 25.0
+    phase2_start = time.time()
+
     late_agents = []
     for aid in range(n):
         ag = agents[aid]
@@ -415,63 +593,53 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
         p = all_paths[aid]
         if not p:
             continue
-        # 计算路径中到达 goal 的时间
-        arrive_t = -1
-        for t_idx in range(len(p)):
-            if p[t_idx] == ag.target:
-                arrive_t = t_idx
+        at = _arrive_time(p, ag.target)
+        if at < 0:
+            continue
+        if at > deadlines[aid] * 0.9:
+            late_agents.append((aid, at))
+
+    if late_agents:
+        late_agents.sort(key=lambda x: slacks[x[0]])
+        for aid, old_at in late_agents:
+            if (time.time() - phase2_start) > phase2_budget:
                 break
-        if arrive_t < 0:
-            late_agents.append(aid)
-        elif arrive_t > deadlines[aid]:
-            late_agents.append(aid)
-
-    if late_agents and n <= 80:
-        # 对迟到的 agent 按 slack 排序（最紧急的先重搜）
-        late_agents.sort(key=lambda a: slacks[a])
-
-        for aid in late_agents:
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
             if s is None or g is None:
                 continue
-
-            # 清除旧 reservation，重建排除自己的 reservation
-            v2 = defaultdict(set)
-            e2 = defaultdict(set)
-            for other in range(n):
-                if other != aid and all_paths[other]:
-                    _reserve(v2, e2, all_paths[other], max_timestep, goal=agents[other].target)
-
-            # 用 slack=-1 强制 WEIGHT=1.0 精确搜索
-            replanned = _plan_one(rail, s, ag.initial_direction, g, v2, e2,
+            _unreserve(v_occ, e_occ, all_paths[aid], goal=g)
+            replanned = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ,
                                   max_timestep, _agent_id=aid, n_agents=n,
                                   slack=-1)
             if replanned:
                 replanned = _pad_path(replanned, s, max_timestep)
-                # 检查新路径是否更好（更早到达）
-                new_arrive = -1
-                for t_idx in range(len(replanned)):
-                    if replanned[t_idx] == g:
-                        new_arrive = t_idx
-                        break
-                old_arrive = -1
-                old_p = all_paths[aid]
-                for t_idx in range(len(old_p)):
-                    if old_p[t_idx] == g:
-                        old_arrive = t_idx
-                        break
-                if old_arrive < 0 or (new_arrive >= 0 and new_arrive < old_arrive):
+                new_at = _arrive_time(replanned, g)
+                if new_at >= 0 and new_at < old_at:
                     all_paths[aid] = replanned
+                    _reserve(v_occ, e_occ, replanned, max_timestep, goal=g)
+                else:
+                    _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
+            else:
+                _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
 
-        # 重建全局 reservation
-        v_occ = defaultdict(set)
-        e_occ = defaultdict(set)
-        for aid in range(n):
-            if all_paths[aid]:
-                _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=agents[aid].target)
+    # ---- 方案E: fail agent 贪心前进 ----
+    for aid in range(n):
+        ag = agents[aid]
+        if ag.initial_position is None or ag.target is None:
+            continue
+        p = all_paths[aid]
+        at = _arrive_time(p, ag.target)
+        if at >= 0:
+            continue
+        s, g = ag.initial_position, ag.target
+        greedy = _greedy_move(rail, s, ag.initial_direction, g,
+                              v_occ, e_occ, max_timestep)
+        if greedy and len(greedy) > 1:
+            greedy = _pad_path(greedy, s, max_timestep)
+            all_paths[aid] = greedy
 
-    # 验证 + 修复：快速检查路径冲突
+    # ---- 验证 + 修复 ----
     active_end = 0
     for aid in range(n):
         p = all_paths[aid]
@@ -518,23 +686,21 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
         if not conflict_agents:
             break
 
-        v_fix = defaultdict(set)
-        e_fix = defaultdict(set)
-        for other in range(n):
-            if other not in conflict_agents and all_paths[other]:
-                _reserve(v_fix, e_fix, all_paths[other], max_timestep, goal=agents[other].target)
+        # MEM-FIX: 复用 v_occ/e_occ，只移除冲突 agent 再重规划
+        for aid in conflict_agents:
+            _unreserve(v_occ, e_occ, all_paths[aid], goal=agents[aid].target)
 
         for aid in sorted(conflict_agents, key=lambda a: slacks[a]):
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
             if s is None or g is None:
                 continue
-            replanned = _plan_one(rail, s, ag.initial_direction, g, v_fix, e_fix,
+            replanned = _plan_one(rail, s, ag.initial_direction, g, v_occ, e_occ,
                                   max_timestep, _agent_id=aid, n_agents=n,
                                   slack=slacks[aid])
             if not replanned:
                 replanned = _plan_with_delay(rail, s, ag.initial_direction, g,
-                                             v_fix, e_fix, max_timestep,
+                                             v_occ, e_occ, max_timestep,
                                              n_agents=n, slack=slacks[aid],
                                              _agent_id=aid)
             if replanned:
@@ -542,12 +708,12 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             else:
                 replanned = _pad_path([s], s, max_timestep)
             all_paths[aid] = replanned
-            _reserve(v_fix, e_fix, replanned, max_timestep, goal=g)
+            _reserve(v_occ, e_occ, replanned, max_timestep, goal=g)
 
     return all_paths
 
 # ======================================================================
-# MOD-V3 方案5: replan — DDL 感知排序
+# replan
 # ======================================================================
 
 def replan(
@@ -560,6 +726,7 @@ def replan(
     failed_agents: List[int],
 ):
     n = len(agents)
+    # MEM-FIX: 浅拷贝路径（list of list 共享内部 tuple）
     new_paths: List[List[Position]] = [list(p) for p in existing_paths]
     affected = set(new_malfunction_agents) | set(failed_agents)
 
@@ -576,7 +743,6 @@ def replan(
             g = agents[aid].target
             _reserve(v_occ, e_occ, existing_paths[aid], max_timestep, goal=g)
 
-    # MOD-V3 方案5: 按剩余 slack 排序（最紧急的先重规划）
     def _remaining_slack(aid):
         ag = agents[aid]
         ddl = getattr(ag, "deadline", None)
@@ -636,7 +802,6 @@ def replan(
 
         cur_dir = ag.direction if getattr(ag, "direction", None) is not None else ag.initial_direction
 
-        # 计算 replan 时的 slack
         ddl = getattr(ag, "deadline", None)
         if ddl is None:
             ddl = max_timestep
@@ -649,7 +814,7 @@ def replan(
                            n_agents=n, slack=replan_slack)
 
         if not suffix:
-            for delay in [3, 10, 25]:
+            for delay in [3, 10, 25, 50]:
                 if delay >= remaining:
                     break
                 wait_extra = [actual_pos] * delay
