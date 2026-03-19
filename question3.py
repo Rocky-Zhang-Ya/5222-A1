@@ -1,7 +1,7 @@
 
 from lib_piglet.utils.tools import eprint
 from typing import List, Tuple, Dict, Set, Optional
-import glob, os, sys, time, json, heapq, random
+import glob, os, sys, time, json, heapq, random, gc
 from collections import defaultdict, deque
 
 try:
@@ -97,20 +97,23 @@ def _pad_path(path: List[Position], fallback: Position, horizon: int) -> List[Po
     return cleaned
 
 # ======================================================================
-# 轨道真实距离启发式（BFS 预计算 + 缓存）
-# MEM-FIX: 每个实例开始时清理缓存，避免跨实例累积
+# 轨道真实距离启发式（BFS 预计算 + LRU 缓存）
+# MEM-FIX-V2: _GOAL_DIST_CACHE 使用 LRU 淘汰，限制缓存条目数
 # ======================================================================
 
 _RAIL_GRAPH_CACHE: Dict[int, tuple] = {}
 _GOAL_DIST_CACHE: Dict[tuple, Dict] = {}
+_GOAL_DIST_ORDER: list = []
+_GOAL_DIST_MAX = 40
 
 def _rail_key(rail: GridTransitionMap) -> int:
     return id(rail)
 
 def _clear_all_caches():
-    """MEM-FIX: 清理所有全局缓存，防止跨实例内存累积。"""
+    """MEM-FIX-V2: 清理所有全局缓存。"""
     _RAIL_GRAPH_CACHE.clear()
     _GOAL_DIST_CACHE.clear()
+    _GOAL_DIST_ORDER.clear()
 
 def _build_rail_graph(rail: GridTransitionMap):
     rk = _rail_key(rail)
@@ -153,7 +156,13 @@ def _goal_dist(rail: GridTransitionMap, goal: Position) -> Dict:
             if p not in dist:
                 dist[p] = cd + 1
                 q.append(p)
+    # MEM-FIX-V2: LRU 淘汰 — 超过上限时丢弃最早的缓存
+    if len(_GOAL_DIST_CACHE) >= _GOAL_DIST_MAX:
+        while _GOAL_DIST_ORDER and len(_GOAL_DIST_CACHE) >= _GOAL_DIST_MAX:
+            old_key = _GOAL_DIST_ORDER.pop(0)
+            _GOAL_DIST_CACHE.pop(old_key, None)
     _GOAL_DIST_CACHE[ck] = dist
+    _GOAL_DIST_ORDER.append(ck)
     return dist
 
 def _h(rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
@@ -210,6 +219,7 @@ def _unreserve(v_occ, e_occ, path: List[Position], goal: Position = None):
 
 # ======================================================================
 # 核心 A*（follow 冲突检测 + 内存控制）
+# MEM-FIX-V2: 大幅降低大 level 的 MAX_STATES 以控制峰值内存
 # ======================================================================
 
 def _plan_one(
@@ -228,25 +238,32 @@ def _plan_one(
     if goal is None:
         return [start]
 
-    # MEM-FIX: 大 level 降低 MAX_STATES 避免内存爆炸
-    # 150 agents: 每个 _plan_one 最多用 ~20000 states × ~120 bytes ≈ 2.4MB
-    # 150 agents × 多轮调用时 states 字典会被 GC，但峰值需要控制
+    # MEM-FIX-V2: 根据 n_agents 分档控制
+    # 关键思路：n>=75 时每个 state ≈ 200 bytes（key+value+parent+heap entry）
+    # 15000 states ≈ 3MB，在 replan 高频调用下可控
     if n_agents >= 100:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 25000, 40000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 15000, 20000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 20000, 35000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 12000, 18000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.3, 18000, 30000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.3, 10000, 15000
+    elif n_agents >= 50:
+        if slack < 20:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 20000, 30000
+        elif slack < 50:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 18000, 25000
+        else:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 15000, 20000
     elif n_agents >= 30:
         if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 70000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 50000
         elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 35000, 60000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 40000
         else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 30000, 50000
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.2, 20000, 35000
     else:
-        WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 100000
+        WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
 
     base_h = _h(rail, start, start_dir, goal)
 
@@ -322,6 +339,7 @@ def _plan_one(
 
 # ======================================================================
 # 延迟出发 A*
+# MEM-FIX-V2: 大 level 减少尝试次数
 # ======================================================================
 
 def _plan_with_delay(
@@ -336,7 +354,12 @@ def _plan_with_delay(
     slack: int = 999,
     _agent_id: int = -1,
 ) -> List[Position]:
-    for delay in [3, 8, 15, 30, 60, 120, 200]:
+    # MEM-FIX-V2: n>=75 时减少延迟尝试次数（每次调 _plan_one 都分配 states）
+    if n_agents >= 75:
+        delays = [3, 10, 30, 80]
+    else:
+        delays = [3, 8, 15, 30, 60, 120, 200]
+    for delay in delays:
         if delay >= max_t:
             break
         wait_prefix = [start] * delay
@@ -429,12 +452,12 @@ def _arrive_time(path: List[Position], goal: Position) -> int:
     return -1
 
 # ======================================================================
-# get_path — 内存安全版本
+# get_path — 内存安全版本 V2
 # ======================================================================
 
 def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
-    # MEM-FIX: 清理所有缓存，避免跨实例累积
     _clear_all_caches()
+    gc.collect()
     gp_start = time.time()
 
     n = len(agents)
@@ -501,9 +524,9 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
                 failed_set.discard(aid)
 
-    # ---- 方案D: blocker 交换（时间+数量控制）----
+    # ---- 方案D: blocker 交换 ----
     if failed_set and (time.time() - gp_start) < 40:
-        swap_budget = min(len(failed_set), 20)
+        swap_budget = min(len(failed_set), 15)
         swap_tried = 0
         for aid in sorted(failed_set, key=lambda a: slacks[a]):
             if swap_tried >= swap_budget or (time.time() - gp_start) > 45:
@@ -547,15 +570,14 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
                 all_paths[blocker] = old_blocker_path
 
-    # ---- 第三轮：反转顺序（MEM-FIX: 只在小规模时执行）----
-    if failed_set and len(failed_set) <= 25 and n <= 80 and (time.time() - gp_start) < 50:
+    # ---- 第三轮：反转顺序（只在小规模时）----
+    if failed_set and len(failed_set) <= 20 and n <= 50 and (time.time() - gp_start) < 50:
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
             if b >= 0:
                 involved.add(b)
 
-        # MEM-FIX: 复用全局 v_occ/e_occ，只移除 involved 的 reservation
         for aid in involved:
             _unreserve(v_occ, e_occ, all_paths[aid], goal=agents[aid].target)
 
@@ -581,8 +603,8 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 all_paths[aid] = _pad_path([s], s, max_timestep)
                 _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
 
-    # ---- 方案C+F: 两阶段重搜（时间预算，只重搜接近迟到的）----
-    phase2_budget = 25.0
+    # ---- 方案C+F: 两阶段重搜 ----
+    phase2_budget = 20.0
     phase2_start = time.time()
 
     late_agents = []
@@ -639,7 +661,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             greedy = _pad_path(greedy, s, max_timestep)
             all_paths[aid] = greedy
 
-    # ---- 验证 + 修复 ----
+    # ---- 验证 + 修复（最多 2 轮）----
     active_end = 0
     for aid in range(n):
         p = all_paths[aid]
@@ -651,7 +673,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 break
     check_horizon = min(active_end + 10, max_timestep + 1)
 
-    for repair_round in range(3):
+    for repair_round in range(2):
         conflict_agents = set()
         for t in range(check_horizon):
             seen: Dict = {}
@@ -686,7 +708,6 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
         if not conflict_agents:
             break
 
-        # MEM-FIX: 复用 v_occ/e_occ，只移除冲突 agent 再重规划
         for aid in conflict_agents:
             _unreserve(v_occ, e_occ, all_paths[aid], goal=agents[aid].target)
 
@@ -710,10 +731,14 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             all_paths[aid] = replanned
             _reserve(v_occ, e_occ, replanned, max_timestep, goal=g)
 
+    # MEM-FIX-V2: get_path 完成后释放 reservation 内存
+    del v_occ, e_occ
+    gc.collect()
+
     return all_paths
 
 # ======================================================================
-# replan
+# replan — MEM-FIX-V2: 减少拷贝
 # ======================================================================
 
 def replan(
@@ -726,15 +751,17 @@ def replan(
     failed_agents: List[int],
 ):
     n = len(agents)
-    # MEM-FIX: 浅拷贝路径（list of list 共享内部 tuple）
-    new_paths: List[List[Position]] = [list(p) for p in existing_paths]
     affected = set(new_malfunction_agents) | set(failed_agents)
 
     if not affected:
+        new_paths = []
         for aid in range(n):
             s = agents[aid].initial_position or (0, 0)
-            new_paths[aid] = _pad_path(new_paths[aid], s, max_timestep)
+            new_paths.append(_pad_path(existing_paths[aid], s, max_timestep))
         return new_paths
+
+    # MEM-FIX-V2: 只拷贝受影响的路径，其余共享引用
+    new_paths: List[List[Position]] = list(existing_paths)
 
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
