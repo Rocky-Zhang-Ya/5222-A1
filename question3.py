@@ -186,6 +186,12 @@ def _h_fast(pos: Position, goal: Position) -> int:
     """MEM/CPU-FIX: replan 用 Manhattan，避免频繁 BFS。"""
     return _manhattan(pos, goal)
 
+def _h_select(fast_h: bool, rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
+    """OPT-V6: fast_h 时用 Manhattan 作启发式，加速大批量 solo/subset（仍 admissible 下界）。"""
+    if fast_h:
+        return _manhattan(pos, goal)
+    return _h(rail, pos, d, goal)
+
 # ======================================================================
 # Reservation Table（增量更新）
 # ======================================================================
@@ -259,6 +265,7 @@ def _plan_one(
     _agent_id: int = -1,
     n_agents: int = 0,
     slack: int = 999,
+    fast_h: bool = False,
 ) -> List[Position]:
     if goal is None:
         return [start]
@@ -290,7 +297,7 @@ def _plan_one(
     else:
         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
 
-    base_h = _h(rail, start, start_dir, goal)
+    base_h = _h_select(fast_h, rail, start, start_dir, goal)
 
     deadline_horizon = t_offset + base_h + max(0, slack) + 20
     local_horizon = min(max_t, max(base_h * 5 + 100, deadline_horizon))
@@ -309,7 +316,7 @@ def _plan_one(
     sk = (start[0], start[1], start_dir, 0)
     best_g = {sk: 0}
     parent: Dict[tuple, tuple] = {}
-    heapq.heappush(open_q, (WEIGHT * base_h, 0, start[0], start[1], start_dir, 0))
+    heapq.heappush(open_q, (WEIGHT * float(base_h), 0, start[0], start[1], start_dir, 0))
 
     expanded = 0
     while open_q:
@@ -358,7 +365,7 @@ def _plan_one(
             if ng < best_g.get(nk, 10**18):
                 best_g[nk] = ng
                 parent[nk] = key
-                heapq.heappush(open_q, (ng + WEIGHT * _h(rail, nxt, nd, goal), ng, nxt[0], nxt[1], nd, t + 1))
+                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, nxt, nd, goal), ng, nxt[0], nxt[1], nd, t + 1))
 
     return []
 
@@ -391,7 +398,8 @@ def _plan_with_delay(
         remaining = max_t - delay
         result = _plan_one(rail, start, start_dir, goal, v_occ, e_occ,
                            remaining, t_offset=delay, _agent_id=_agent_id,
-                           n_agents=n_agents, slack=max(0, slack - delay))
+                           n_agents=n_agents, slack=max(0, slack - delay),
+                           fast_h=False)
         if result:
             return wait_prefix + result
     return []
@@ -721,34 +729,50 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
             solo = _plan_one(rail, s, ag.initial_direction, g, empty_v, empty_e,
-                             max_timestep, _agent_id=aid, n_agents=1, slack=999)
+                             max_timestep, _agent_id=aid, n_agents=1, slack=999,
+                             fast_h=True)
             if solo:
                 solo = _pad_path(solo, s, max_timestep)
                 all_paths[aid] = solo
 
-    # ---- OPT-V5: 子集重规划 — 专治 level_4/test_5、level_6/test_4 等高 P（大量未到达）----
-    # 在「其他人路径固定」的 reservation 下，依次为仍未到达的 agent 再试冲突约束 A*
-    def _collect_not_done():
+    # ---- OPT-V5/V6: 子集重规划 — 含「从未到达」+「路径到过终点但太晚（仿真易挂）」----
+    # 原因：贪心可能让 _arrive_time>=0，但路径与全局冲突/过晚，评测 done 仍低；旧逻辑 still 为空则完全不跑
+    def _subset_candidates():
         out = []
         for aid in range(n):
             ag = agents[aid]
             if ag.initial_position is None or ag.target is None:
                 continue
-            if _arrive_time(all_paths[aid], ag.target) < 0:
-                out.append(aid)
-        return out
+            at = _arrive_time(all_paths[aid], ag.target)
+            ddl = deadlines[aid]
+            if at < 0:
+                out.append((0, 10**9, aid))
+            elif at > int(ddl * 0.92):
+                out.append((1, at - ddl, aid))
+        out.sort(key=lambda x: (x[0], -x[1]))
+        return [t[2] for t in out]
 
-    still = _collect_not_done()
-    # 阈值：至少 3 个未完成，或超过 n 的 6%（约 50 里 3 个、150 里 9 个）
-    need_subset = len(still) >= max(3, (n * 6 + 99) // 100)
+    still = _subset_candidates()
+    min_k = max(2, (n * 4 + 99) // 100)
+    has_stranded = any(
+        agents[a].target is not None and _arrive_time(all_paths[a], agents[a].target) < 0
+        for a in still
+    )
+    need_subset = (len(still) >= min_k) or (has_stranded and len(still) >= 1)
     subset_budget = 45.0 if n >= 100 else 25.0
     if (time.time() - gp_start) > 450 and n >= 100:
         subset_budget = 18.0
     if need_subset and still and (time.time() - gp_start) < 520:
         t0_sub = time.time()
-        still.sort(key=lambda a: slacks[a])
-        if n >= 100 and len(still) > 50:
-            still = still[:50]
+        def _sub_order(aid):
+            ag = agents[aid]
+            at = _arrive_time(all_paths[aid], ag.target)
+            return (0 if at < 0 else 1, slacks[aid])
+        still.sort(key=_sub_order)
+        if n >= 100:
+            still = still[:55]
+        elif n >= 50:
+            still = still[:35]
         v_sub = defaultdict(set)
         e_sub = defaultdict(set)
         others = [a for a in range(n) if a not in still]
@@ -763,7 +787,8 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             if s is None or g is None:
                 continue
             p = _plan_one(rail, s, ag.initial_direction, g, v_sub, e_sub,
-                          max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid])
+                          max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid],
+                          fast_h=(n >= 80))
             if not p:
                 p = _plan_with_delay(rail, s, ag.initial_direction, g, v_sub, e_sub,
                                      max_timestep, n_agents=n, slack=slacks[aid], _agent_id=aid)
@@ -776,18 +801,11 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     v_occ, e_occ = _rebuild_reservations(all_paths, agents, n, max_timestep)
 
     # ---- 验证 + 修复（最多 2 轮）----
-    active_end = 0
-    for aid in range(n):
-        p = all_paths[aid]
-        if not p or len(p) < 2:
-            continue
-        for t in range(len(p) - 1, 0, -1):
-            if p[t] != p[t - 1]:
-                active_end = max(active_end, t + 1)
-                break
-    check_horizon = min(active_end + 10, max_timestep + 1)
+    # OPT-V6: 必须用完整 horizon 检测顶点/边冲突。active_end+10 会漏掉中后期冲突，
+    # 导致「静态路径看起来能到终点」但与其他 agent 时空冲突 → 仿真 done 低、分数不变。
+    check_horizon = max_timestep + 1
 
-    for repair_round in range(2):
+    for repair_round in range(3):
         conflict_agents = set()
         for t in range(check_horizon):
             seen: Dict = {}
