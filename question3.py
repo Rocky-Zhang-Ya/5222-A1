@@ -119,10 +119,15 @@ def _clear_all_caches():
     _GOAL_DIST_ORDER.clear()
 
 def _set_goal_cache_limit(n_agents: int):
-    """MEM-FIX-V3: 按实例规模调整 BFS 距离缓存上限，避免 replan 抖动又不至于 OOM。"""
+    """MEM-FIX-V4: 针对 Level 6 (150 agents) 实施更激进的缓存清理，防止 OOM。"""
     global _GOAL_DIST_MAX
-    # n=150 时最多缓存 ~120 个 goal（约几百 MB），显著减少 BFS 重算带来的 30min 卡死
-    _GOAL_DIST_MAX = min(120, max(60, int(n_agents)))
+
+    if n_agents >= 100:
+        # 大地图极端限制：最多只缓存 25 个终点的 BFS 树
+        _GOAL_DIST_MAX = 25
+    else:
+        # 中小地图可以稍微多存一点，但最高不超过 60
+        _GOAL_DIST_MAX = min(60, max(25, int(n_agents)))
 
 def _build_rail_graph(rail: GridTransitionMap):
     rk = _rail_key(rail)
@@ -266,6 +271,7 @@ def _plan_one(
     n_agents: int = 0,
     slack: int = 999,
     fast_h: bool = False,
+    is_replan: bool = False,
 ) -> List[Position]:
     if goal is None:
         return [start]
@@ -296,6 +302,10 @@ def _plan_one(
             WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
     else:
         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
+
+    if is_replan:
+        MAX_STATES = min(MAX_STATES, 5000)
+        MAX_EXPAND = min(MAX_EXPAND, 4000)
 
     base_h = _h_select(fast_h, rail, start, start_dir, goal)
 
@@ -1048,7 +1058,8 @@ def replan(
         suffix = _plan_one(rail, actual_pos, cur_dir, ag.target,
                            v_occ, e_occ,
                            remaining, t_offset=replan_start_t, _agent_id=aid,
-                           n_agents=replan_n, slack=replan_slack)
+                           n_agents=replan_n, slack=replan_slack,
+                           is_replan=True)
 
         # CPU-FIX-V3: replan 延迟重试减少到 2 次
         if not suffix:
@@ -1061,7 +1072,8 @@ def replan(
                                    v_occ, e_occ,
                                    sub_remaining, t_offset=replan_start_t + delay,
                                    _agent_id=aid, n_agents=replan_n,
-                                   slack=max(0, replan_slack - delay))
+                                   slack=max(0, replan_slack - delay),
+                                   is_replan=True)
                 if suffix:
                     wait_tail = wait_tail + wait_extra
                     break
