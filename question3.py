@@ -208,6 +208,18 @@ def _reserve(v_occ, e_occ, path: List[Position], horizon: int, goal: Position = 
         if a is not None and b is not None and a != b:
             e_occ[t].add((a, b))
 
+def _rebuild_reservations(all_paths, agents, n: int, max_timestep: int):
+    """OPT-V5: 根据当前 all_paths 从零重建 reservation（修复 greedy/solo 改路径后 v_occ 陈旧）。"""
+    v_occ = defaultdict(set)
+    e_occ = defaultdict(set)
+    for aid in range(n):
+        p = all_paths[aid]
+        if not p:
+            continue
+        g = agents[aid].target
+        _reserve(v_occ, e_occ, p, max_timestep, goal=g)
+    return v_occ, e_occ
+
 def _unreserve(v_occ, e_occ, path: List[Position], goal: Position = None):
     if not path:
         return
@@ -586,8 +598,8 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
                 all_paths[blocker] = old_blocker_path
 
-    # ---- 第三轮：反转顺序 (OPT-V4: 放宽到 n<=100) ----
-    if failed_set and len(failed_set) <= 30 and n <= 100 and (time.time() - gp_start) < 60:
+    # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----
+    if failed_set and len(failed_set) <= 35 and n <= 150 and (time.time() - gp_start) < 70:
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
@@ -676,6 +688,92 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
         if greedy and len(greedy) > 1:
             greedy = _pad_path(greedy, s, max_timestep)
             all_paths[aid] = greedy
+
+    # ---- OPT-V4/V5: solo 抢救 + 时间上限（避免 level_6/test_0 类 1000s+ plan time）----
+    # 未完成 agent 的 SIC = max_timestep（2400），远比 penalty 可怕
+    rescue_start = time.time()
+    not_done = []
+    for aid in range(n):
+        ag = agents[aid]
+        if ag.initial_position is None or ag.target is None:
+            continue
+        at = _arrive_time(all_paths[aid], ag.target)
+        if at < 0:
+            not_done.append(aid)
+
+    if not_done:
+        not_done.sort(key=lambda a: slacks[a])
+        elapsed_pre = time.time() - gp_start
+        rescue_budget = 15.0
+        if n >= 100:
+            if elapsed_pre > 400:
+                rescue_budget = 5.0
+            elif elapsed_pre > 280:
+                rescue_budget = 9.0
+            # 大实例只抢救最紧急的一批，避免 150×solo×大搜索
+            if len(not_done) > 45:
+                not_done = not_done[:45]
+        empty_v = defaultdict(set)
+        empty_e = defaultdict(set)
+        for aid in not_done:
+            if (time.time() - rescue_start) > rescue_budget:
+                break
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            solo = _plan_one(rail, s, ag.initial_direction, g, empty_v, empty_e,
+                             max_timestep, _agent_id=aid, n_agents=1, slack=999)
+            if solo:
+                solo = _pad_path(solo, s, max_timestep)
+                all_paths[aid] = solo
+
+    # ---- OPT-V5: 子集重规划 — 专治 level_4/test_5、level_6/test_4 等高 P（大量未到达）----
+    # 在「其他人路径固定」的 reservation 下，依次为仍未到达的 agent 再试冲突约束 A*
+    def _collect_not_done():
+        out = []
+        for aid in range(n):
+            ag = agents[aid]
+            if ag.initial_position is None or ag.target is None:
+                continue
+            if _arrive_time(all_paths[aid], ag.target) < 0:
+                out.append(aid)
+        return out
+
+    still = _collect_not_done()
+    # 阈值：至少 3 个未完成，或超过 n 的 6%（约 50 里 3 个、150 里 9 个）
+    need_subset = len(still) >= max(3, (n * 6 + 99) // 100)
+    subset_budget = 45.0 if n >= 100 else 25.0
+    if (time.time() - gp_start) > 450 and n >= 100:
+        subset_budget = 18.0
+    if need_subset and still and (time.time() - gp_start) < 520:
+        t0_sub = time.time()
+        still.sort(key=lambda a: slacks[a])
+        if n >= 100 and len(still) > 50:
+            still = still[:50]
+        v_sub = defaultdict(set)
+        e_sub = defaultdict(set)
+        others = [a for a in range(n) if a not in still]
+        for aid in others:
+            if all_paths[aid]:
+                _reserve(v_sub, e_sub, all_paths[aid], max_timestep, goal=agents[aid].target)
+        for aid in still:
+            if (time.time() - t0_sub) > subset_budget:
+                break
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            if s is None or g is None:
+                continue
+            p = _plan_one(rail, s, ag.initial_direction, g, v_sub, e_sub,
+                          max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid])
+            if not p:
+                p = _plan_with_delay(rail, s, ag.initial_direction, g, v_sub, e_sub,
+                                     max_timestep, n_agents=n, slack=slacks[aid], _agent_id=aid)
+            if p:
+                p = _pad_path(p, s, max_timestep)
+                all_paths[aid] = p
+                _reserve(v_sub, e_sub, p, max_timestep, goal=g)
+
+    # OPT-V5: greedy/solo/subset 改过路径后必须重建 reservation，否则 repair 在错误表上工作
+    v_occ, e_occ = _rebuild_reservations(all_paths, agents, n, max_timestep)
 
     # ---- 验证 + 修复（最多 2 轮）----
     active_end = 0
