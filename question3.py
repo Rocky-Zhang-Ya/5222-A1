@@ -357,18 +357,7 @@ def _plan_one(
 
         if not conflict(cur, cur, t):
             nk = (x, y, d, t + 1)
-            # ==========================================
-            # OPT-SCORE: 智能避让区惩罚 (Safe Haven Penalty)
-            # 统计当前坐标在当前朝向下的可用出口数
-            tr = rail.get_transitions(x, y, d)
-            valid_exits = sum(1 for val in tr if val)
-            
-            # 如果有效出口 <= 1，说明是单行道/死胡同。在这里原地等待会像塞子一样堵死后方所有车辆！重罚！
-            # 如果有效出口 > 1，说明是岔路口/道岔。适合作为避让点停车，正常代价。
-            wait_cost = 6 if valid_exits <= 1 else 1
-            ng = g + wait_cost
-            # ==========================================
-            
+            ng = g + 1  # 恢复为 +1，让火车敢于等待！
             if ng < best_g.get(nk, 10**18):
                 best_g[nk] = ng
                 parent[nk] = key
@@ -581,7 +570,63 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, planned, max_timestep, goal=g)
                 failed_set.discard(aid)
 
+
+    # ======================================================================
+    # OPT-GLOBAL: 全局优先级反转重规划 (Failed-First Full Replan)
+    # 利用剩余时间，把第一轮失败的 agent 提到最前面重新规划整个世界！
+    # ======================================================================
+    if failed_set and (time.time() - gp_start) < 200: # 给它充足的 200 秒预算
+        # 1. 将失败的 agent 内部按紧急度排序，作为最优先批次
+        failed_list = sorted(list(failed_set), key=lambda a: slacks[a])
+        # 2. 原本成功的 agent 紧随其后
+        success_list = [a for a in order if a not in failed_set]
+        new_order = failed_list + success_list
+        
+        # 3. 建立一个平行的宇宙（全新的空预留表和路径）
+        alt_paths = [[] for _ in range(n)]
+        alt_v_occ = defaultdict(set)
+        alt_e_occ = defaultdict(set)
+        alt_failed = set()
+        
+        for aid in new_order:
+            ag = agents[aid]
+            s, g = ag.initial_position, ag.target
+            if s is None or g is None:
+                continue
+            
+            # 在新宇宙中规划
+            planned = _plan_one(rail, s, ag.initial_direction, g, alt_v_occ, alt_e_occ,
+                                max_timestep, _agent_id=aid, n_agents=n,
+                                slack=slacks[aid])
+            
+            # 如果没找到，尝试延迟出发
+            if not planned:
+                planned = _plan_with_delay(rail, s, ag.initial_direction, g,
+                                           alt_v_occ, alt_e_occ, max_timestep,
+                                           n_agents=n, slack=slacks[aid], _agent_id=aid)
+                
+            if not planned:
+                alt_failed.add(aid)
+                alt_paths[aid] = _pad_path([s], s, max_timestep)
+                _reserve(alt_v_occ, alt_e_occ, alt_paths[aid], max_timestep, goal=g)
+            else:
+                planned = _pad_path(planned, s, max_timestep)
+                alt_paths[aid] = planned
+                _reserve(alt_v_occ, alt_e_occ, planned, max_timestep, goal=g)
+                
+        # 4. 终极对决：如果新宇宙失败的人数 比 旧宇宙少，我们直接覆盖采用新宇宙！
+        if len(alt_failed) < len(failed_set):
+            all_paths = alt_paths
+            v_occ = alt_v_occ
+            e_occ = alt_e_occ
+            failed_set = alt_failed
+    # ======================================================================
+
+
+
+
     # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----
+    
     if failed_set and (time.time() - gp_start) < 180:  # 改为 180 秒
         swap_budget = min(len(failed_set), 25)
         swap_tried = 0
