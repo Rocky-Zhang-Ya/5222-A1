@@ -357,11 +357,22 @@ def _plan_one(
 
         if not conflict(cur, cur, t):
             nk = (x, y, d, t + 1)
-            ng = g + 1
+            # ==========================================
+            # OPT-SCORE: 智能避让区惩罚 (Safe Haven Penalty)
+            # 统计当前坐标在当前朝向下的可用出口数
+            tr = rail.get_transitions(x, y, d)
+            valid_exits = sum(1 for val in tr if val)
+            
+            # 如果有效出口 <= 1，说明是单行道/死胡同。在这里原地等待会像塞子一样堵死后方所有车辆！重罚！
+            # 如果有效出口 > 1，说明是岔路口/道岔。适合作为避让点停车，正常代价。
+            wait_cost = 6 if valid_exits <= 1 else 1
+            ng = g + wait_cost
+            # ==========================================
+            
             if ng < best_g.get(nk, 10**18):
                 best_g[nk] = ng
                 parent[nk] = key
-                heapq.heappush(open_q, (ng + WEIGHT * _h(rail, cur, d, goal) + 0.2, ng, x, y, d, t + 1))
+                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, cur, d, goal) + 0.2, ng, x, y, d, t + 1))
 
         tr = rail.get_transitions(x, y, d)
         for nd in range(len(tr)):
@@ -571,7 +582,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 failed_set.discard(aid)
 
     # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----
-    if failed_set and (time.time() - gp_start) < 50:
+    if failed_set and (time.time() - gp_start) < 180:  # 改为 180 秒
         swap_budget = min(len(failed_set), 25)
         swap_tried = 0
         for aid in sorted(failed_set, key=lambda a: slacks[a]):
@@ -617,7 +628,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 all_paths[blocker] = old_blocker_path
 
     # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----
-    if failed_set and len(failed_set) <= 35 and n <= 150 and (time.time() - gp_start) < 70:
+    if failed_set and len(failed_set) <= 45 and n <= 150 and (time.time() - gp_start) < 220:
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
@@ -650,7 +661,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
                 _reserve(v_occ, e_occ, all_paths[aid], max_timestep, goal=g)
 
     # ---- 方案C+F: 两阶段重搜 (OPT-V4: 增加时间预算) ----
-    phase2_budget = 35.0
+    phase2_budget = 120.0  # 给迟到抢救更多时间
     phase2_start = time.time()
 
     late_agents = []
@@ -722,7 +733,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     if not_done:
         not_done.sort(key=lambda a: slacks[a])
         elapsed_pre = time.time() - gp_start
-        rescue_budget = 15.0
+        rescue_budget = 60.0
         if n >= 100:
             if elapsed_pre > 400:
                 rescue_budget = 5.0
@@ -769,7 +780,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
         for a in still
     )
     need_subset = (len(still) >= min_k) or (has_stranded and len(still) >= 1)
-    subset_budget = 45.0 if n >= 100 else 25.0
+    subset_budget = 120.0 if n >= 100 else 80.0
     if (time.time() - gp_start) > 450 and n >= 100:
         subset_budget = 18.0
     if need_subset and still and (time.time() - gp_start) < 520:
