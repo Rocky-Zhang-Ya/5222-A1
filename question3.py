@@ -911,6 +911,53 @@ def replan(
     n = len(agents)
     affected = set(new_malfunction_agents) | set(failed_agents)
 
+    # ======================================================================
+    # OPT-BUGFIX: 修复 Malfunction 导致的连环追尾死锁 (Cascading Detection)
+    # ======================================================================
+    if affected:
+        # 1. 建立一个快速查找表，记录正常 agent 在未来时间步打算去哪个坐标
+        # 格式: (time, pos) -> agent_id
+        normal_future_occ = {}
+        for aid in range(n):
+            if aid not in affected:
+                p = existing_paths[aid]
+                if not p:
+                    continue
+                g = agents[aid].target
+                arrive_t = len(p)
+                if g is not None:
+                    for t_idx in range(len(p)):
+                        if p[t_idx] == g:
+                            arrive_t = t_idx + 1
+                            break
+                # 记录从当前时间开始的未来占用
+                for t in range(max(current_timestep, 0), min(arrive_t, len(p))):
+                    if p[t] is not None:
+                        normal_future_occ[(t, p[t])] = aid
+
+        # 2. 检查故障 agent 原地停留期间，是否挡住了正常的 agent
+        cascaded_affected = set()
+        for mal_aid in new_malfunction_agents:
+            ag = agents[mal_aid]
+            actual_pos = ag.position or ag.initial_position
+            if actual_pos is None:
+                continue
+            
+            # 获取故障停留时长
+            mal = getattr(ag, "malfunction_data", None)
+            extra_wait = max(0, int(mal.get("malfunction", 0))) if isinstance(mal, dict) else 0
+
+            # 检查故障停留的这段时间内，有没有正常 agent 原计划路过这里
+            # 多检查 1 个 timestep 以确保安全裕度
+            for t in range(current_timestep, current_timestep + extra_wait + 1):
+                if (t, actual_pos) in normal_future_occ:
+                    blocked_aid = normal_future_occ[(t, actual_pos)]
+                    cascaded_affected.add(blocked_aid)
+
+        # 3. 将被挡住的正常 agent 也强制加入重规划列表！
+        affected.update(cascaded_affected)
+    # ======================================================================
+
     if not affected:
         new_paths = []
         for aid in range(n):
@@ -920,13 +967,15 @@ def replan(
 
     new_paths: List[List[Position]] = list(existing_paths)
 
-    # CPU-FIX-V3: 只构建 current_timestep 之后的 reservation（跳过已过去的时间步）
+    # CPU-FIX-V3: 只构建 current_timestep 之后的 reservation
     v_occ = defaultdict(set)
     e_occ = defaultdict(set)
     for aid in range(n):
         if aid not in affected:
             g = agents[aid].target
             _reserve_from(v_occ, e_occ, existing_paths[aid], current_timestep, goal=g)
+    
+   
 
     def _remaining_slack(aid):
         ag = agents[aid]
