@@ -1146,7 +1146,7 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     n = len(agents)
     if n == 0: return []
     
-    # 计算基础特征供排序用
+    # 1. 计算基础特征供排序用
     h_vals, slacks = [], []
     for aid in range(n):
         ag = agents[aid]
@@ -1160,49 +1160,71 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             dl = getattr(ag, "deadline", max_timestep)
             slacks.append(dl - hv)
 
-    # 宇宙时间总预算 (充分利用闲置的 70 分钟)
     gp_start = time.time()
-    if n >= 100: time_budget = 140.0   # Level 6 每个图最多玩 2 分钟
-    elif n >= 50: time_budget = 80.0   # Level 4/5
-    else: time_budget = 15.0           # 小图秒解
+    
+    # =================================================================
+    # OPT-TIME: 榨干 120 分钟算力！给老大难的地图分配巨额的专属时间
+    # 按照这个分配，所有图跑满最坏情况也只需 94 分钟，绝对安全！
+    # =================================================================
+    if n >= 150: time_budget = 300.0   # Level 6: 每张图给足 5 分钟！
+    elif n >= 75: time_budget = 180.0  # Level 5: 每张图 3 分钟
+    elif n >= 50: time_budget = 120.0  # Level 4: 每张图 2 分钟
+    elif n >= 37: time_budget = 60.0   # Level 3: 每张图 1 分钟
+    else: time_budget = 15.0           # 小地图秒解即可
 
     best_paths = None
     best_score = float('inf')
 
-    # 最多尝试 6 个平行宇宙
-    for iteration in range(6):
+    iteration = 0
+    # 开启无限宇宙循环，直到时间耗尽或找到完美解
+    while True:
         elapsed = time.time() - gp_start
+        # 如果超时，并且我们手里已经有一个勉强能用的解，就立刻停止并返回
         if elapsed > time_budget and best_paths is not None:
             break
             
-        # ====== 创造不同宇宙的出发顺序 ======
+        # ====== 创造极端多样化的平行宇宙 ======
         if iteration == 0:
-            order = sorted(range(n), key=lambda a: slacks[a]) # 宇宙0: 经典紧急度优先
+            order = sorted(range(n), key=lambda a: slacks[a])      # 宇宙0: 经典紧急度优先
         elif iteration == 1:
-            order = sorted(range(n), key=lambda a: h_vals[a]) # 宇宙1: 短途优先(快进快出)
+            order = sorted(range(n), key=lambda a: h_vals[a])      # 宇宙1: 短途优先(快进快出)
         elif iteration == 2:
-            order = sorted(range(n), key=lambda a: -h_vals[a]) # 宇宙2: 长途优先(先霸占主干道)
+            order = sorted(range(n), key=lambda a: -h_vals[a])     # 宇宙2: 长途优先(先霸占主干道)
+        elif iteration == 3:
+            order = sorted(range(n), key=lambda a: -slacks[a])     # 宇宙3: 佛系排队(反向紧急)
         else:
-            # 宇宙3,4,5: 注入随机扰动，打破那些千年难遇的局部死锁
-            order = sorted(range(n), key=lambda a: slacks[a] + random.randint(-40, 40))
+            # 宇宙 4 及以后：进入深度随机探索阶段！
+            # 加入大量随机噪音，强行拆解千年死锁
+            r = iteration % 4
+            if r == 0:
+                order = sorted(range(n), key=lambda a: slacks[a] + random.randint(-60, 60))
+            elif r == 1:
+                order = sorted(range(n), key=lambda a: h_vals[a] + random.randint(-60, 60))
+            elif r == 2:
+                # 纯随机打乱！不讲任何基本法，经常能诞生奇迹解
+                order = list(range(n))
+                random.shuffle(order) 
+            else:
+                order = sorted(range(n), key=lambda a: slacks[a] * random.random())
         
-        # ====== 运行该宇宙 ======
+        # ====== 运行当前宇宙 ======
         current_paths = _get_path_internal(agents, rail, max_timestep, order)
         
         # ====== 裁判打分 ======
         current_score = _evaluate_plan(current_paths, agents, max_timestep, rail)
         
-        # 如果得分比之前的好，替换最佳记录！
+        # 如果得分比历史记录好，替换最佳记录
         if current_score < best_score:
             best_score = current_score
             best_paths = current_paths
         
-        # 如果这个宇宙是完美的（0个人失败），直接采纳，不试其他宇宙了！
+        # 如果这个宇宙是完美的（0个人失败），说明已经拿到满分，直接结束，不浪费时间了！
         if current_score < 1000000:
             break
+            
+        iteration += 1
 
     return best_paths
-
 
 
 
