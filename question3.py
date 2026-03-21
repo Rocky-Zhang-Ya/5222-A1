@@ -279,29 +279,29 @@ def _plan_one(
     # OPT-V4: 重新平衡 — 初始规划时给够搜索空间（路径质量决定 penalty 高低）
     # replan 用 n_agents>=100 档位触发低 MAX_STATES（通过 replan_n）
     # 内存估算：30000 states × 200 bytes ≈ 6MB/call，get_path 串行调用故同时只有 1 个
-    # if n_agents >= 100:
-    #     if slack < 20:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
-    #     elif slack < 50:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 35000
-    #     else:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.15, 20000, 30000
-    # elif n_agents >= 50:
-    #     if slack < 20:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
-    #     elif slack < 50:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
-    #     else:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 25000, 35000
-    # elif n_agents >= 30:
-    #     if slack < 20:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 60000
-    #     elif slack < 50:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
-    #     else:
-    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
-    # else:
-    #     WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
+    if n_agents >= 100:
+        if slack < 20:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
+        elif slack < 50:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 35000
+        else:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.15, 20000, 30000
+    elif n_agents >= 50:
+        if slack < 20:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
+        elif slack < 50:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
+        else:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 25000, 35000
+    elif n_agents >= 30:
+        if slack < 20:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 60000
+        elif slack < 50:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
+        else:
+            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
+    else:
+        WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
 
 
 
@@ -310,20 +310,20 @@ def _plan_one(
     # OPT-FAST: 极速试错模式！绝不钻牛角尖！
     # 如果搜了 5000 步还找不到路，说明这条路被别人堵死了，直接放弃，交给下个宇宙！
     # ==========================================
-    WEIGHT = 1.05
-    MAX_EXPAND = 5000
-    MAX_STATES = 8000
+    # WEIGHT = 1.05
+    # MAX_EXPAND = 5000
+    # MAX_STATES = 8000
     
-    # 游戏运行中的 replan 需要更快
-    if is_replan:
-        MAX_EXPAND = 3000
-        MAX_STATES = 5000
+    # # 游戏运行中的 replan 需要更快
+    # if is_replan:
+    #     MAX_EXPAND = 3000
+    #     MAX_STATES = 5000
 
 
 
 
 
-
+    # 保护机制：如果是 replan 阶段，适度压缩防 OOM
     if is_replan:
         MAX_STATES = min(MAX_STATES, 5000)
         MAX_EXPAND = min(MAX_EXPAND, 4000)
@@ -518,38 +518,38 @@ def _arrive_time(path: List[Position], goal: Position) -> int:
 
 
 
-def _evaluate_plan(paths, agents, max_timestep, rail):
-    """客观评价一个平行宇宙的好坏：分数越低越好"""
-    score = 0
-    failed_count = 0
-    T_max = 8 * (getattr(rail, 'width', 0) + getattr(rail, 'height', 0))
-    if T_max <= 0: T_max = max_timestep
+# def _evaluate_plan(paths, agents, max_timestep, rail):
+#     """客观评价一个平行宇宙的好坏：分数越低越好"""
+#     score = 0
+#     failed_count = 0
+#     T_max = 8 * (getattr(rail, 'width', 0) + getattr(rail, 'height', 0))
+#     if T_max <= 0: T_max = max_timestep
     
-    for aid in range(len(agents)):
-        ag = agents[aid]
-        if ag.initial_position is None or ag.target is None:
-            failed_count += 1
-            continue
-        p = paths[aid]
-        # 找到达时间
-        at = -1
-        if p:
-            for t_idx in range(len(p)):
-                if p[t_idx] == ag.target:
-                    at = t_idx
-                    break
+#     for aid in range(len(agents)):
+#         ag = agents[aid]
+#         if ag.initial_position is None or ag.target is None:
+#             failed_count += 1
+#             continue
+#         p = paths[aid]
+#         # 找到达时间
+#         at = -1
+#         if p:
+#             for t_idx in range(len(p)):
+#                 if p[t_idx] == ag.target:
+#                     at = t_idx
+#                     break
                     
-        if at < 0:
-            failed_count += 1
-            score += T_max  # 失败吃满罚分
-        else:
-            score += at
-            ddl = getattr(ag, "deadline", max_timestep)
-            if at > ddl:
-                score += 2 * (at - ddl)  # 迟到双倍罚分
+#         if at < 0:
+#             failed_count += 1
+#             score += T_max  # 失败吃满罚分
+#         else:
+#             score += at
+#             ddl = getattr(ag, "deadline", max_timestep)
+#             if at > ddl:
+#                 score += 2 * (at - ddl)  # 迟到双倍罚分
                 
-    # 给失败加上极大的权重，确保裁判永远偏好失败人数少的宇宙
-    return score + failed_count * 1000000
+#     # 给失败加上极大的权重，确保裁判永远偏好失败人数少的宇宙
+#     return score + failed_count * 1000000
 
 
 
@@ -558,7 +558,7 @@ def _evaluate_plan(paths, agents, max_timestep, rail):
 # get_path — 内存安全版本 V2
 # ======================================================================
 
-def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int, custom_order: List[int]):
+def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
     _clear_all_caches()
     gc.collect()
     gp_start = time.time()
@@ -593,8 +593,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
             slacks.append(dl - hv)
 
     # ---- 第一轮：按 slack 从小到大 ----
-    # order = sorted(range(n), key=lambda a: slacks[a])
-    order = custom_order  # <--- 使用平行宇宙传进来的顺序
+    order = sorted(range(n), key=lambda a: slacks[a])
+    
     failed_set = set()
 
     for aid in order:
@@ -637,9 +637,9 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
 
 
 
-    # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----  换方法  先关掉
+    # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----  
      
-    if False and failed_set and (time.time() - gp_start) < 25:  # 超过 25 秒就不做交换了，直接下一轮
+    if failed_set and (time.time() - gp_start) < 25:  # 超过 25 秒就不做交换了，直接下一轮
         swap_budget = min(len(failed_set), 10)        # 最多只尝试交换 10 次
         swap_tried = 0
         for aid in sorted(failed_set, key=lambda a: slacks[a]):
@@ -684,8 +684,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
                 _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
                 all_paths[blocker] = old_blocker_path
 
-    # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----  换方法  先关掉
-    if False and failed_set and len(failed_set) <= 45 and n <= 150 and (time.time() - gp_start) < 30: # 压缩到 30 秒
+    # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----  
+    if failed_set and len(failed_set) <= 45 and n <= 150 and (time.time() - gp_start) < 30: # 压缩到 30 秒
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
@@ -735,8 +735,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
         if at > deadlines[aid] * 0.9:
             late_agents.append((aid, at))
 
-    # 换方法  先关掉
-    if False and late_agents:
+    # 
+    if late_agents:
         late_agents.sort(key=lambda x: slacks[x[0]])
         for aid, old_at in late_agents:
             if (time.time() - phase2_start) > phase2_budget:
@@ -788,8 +788,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
         if at < 0:
             not_done.append(aid)
 
-    # 换方法  先关掉
-    if False and not_done:
+    # 
+    if  not_done:
         not_done.sort(key=lambda a: slacks[a])
         elapsed_pre = time.time() - gp_start
         rescue_budget = 10.0  # 统一压缩到 10 秒
@@ -817,6 +817,9 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
 
     # ---- OPT-V5/V6: 子集重规划 — 含「从未到达」+「路径到过终点但太晚（仿真易挂）」----
     # 原因：贪心可能让 _arrive_time>=0，但路径与全局冲突/过晚，评测 done 仍低；旧逻辑 still 为空则完全不跑
+    
+
+    # ---- OPT-TIME: 迭代式大邻域搜索 (Iterative LNS) - 专门利用剩余的一小时算力！ ----
     def _subset_candidates():
         out = []
         for aid in range(n):
@@ -825,6 +828,7 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
                 continue
             at = _arrive_time(all_paths[aid], ag.target)
             ddl = deadlines[aid]
+            # 0 代表完全失败 (Failed)，最优先抢救；1 代表严重迟到，次优先
             if at < 0:
                 out.append((0, 10**9, aid))
             elif at > int(ddl * 0.92):
@@ -832,43 +836,53 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
         out.sort(key=lambda x: (x[0], -x[1]))
         return [t[2] for t in out]
 
-    still = _subset_candidates()
-    min_k = max(2, (n * 4 + 99) // 100)
-    has_stranded = any(
-        agents[a].target is not None and _arrive_time(all_paths[a], agents[a].target) < 0
-        for a in still
-    )
-    need_subset = (len(still) >= min_k) or (has_stranded and len(still) >= 1)
-    # 给小图 10 秒，大图 20 秒
-    subset_budget = 20.0 if n >= 100 else 10.0
+    # 把闲置的时间预算给足：Level 6 给 5 分钟，Level 4/5 给 2-3 分钟
+    lns_time_budget = 300.0 if n >= 100 else 150.0 
     
-
-    # 换方法  先关掉
-    # 删掉那个 450 秒的冗余判断，直接把总门槛控制在 60 秒内
-    if False and need_subset and still and (time.time() - gp_start) < 60:
-        t0_sub = time.time()
+    # 开始车轮战：最多抢救 8 轮，榨干多余算力
+    for lns_iter in range(8):
+        if (time.time() - gp_start) > lns_time_budget:
+            break
+            
+        still = _subset_candidates()
+        if not still:
+            break  # 如果所有人都按时到了，完美通关，直接提前结束！
+            
         def _sub_order(aid):
+            # 💡 核心机制：大盘依然尊重 slack 保证 deadline，但加入局部随机扰动
+            # 只在这些死锁的车辆内部打乱顺序，让他们互相让路
             ag = agents[aid]
             at = _arrive_time(all_paths[aid], ag.target)
-            return (0 if at < 0 else 1, slacks[aid])
+            return (0 if at < 0 else 1, slacks[aid] + random.randint(-20, 20))
+            
         still.sort(key=_sub_order)
+        
+        # 限制每次重搜的规模，防止内存 OOM
         if n >= 100:
-            still = still[:55]
-        elif n >= 50:
-            still = still[:35]
+            current_batch = still[:45]
+        else:
+            current_batch = still[:25]
+            
         v_sub = defaultdict(set)
         e_sub = defaultdict(set)
-        others = [a for a in range(n) if a not in still]
+        
+        # 💡 保护机制：将健康的、没迟到的车辆路径【彻底锁死】！
+        # 绝不影响他们的 Deadline
+        others = [a for a in range(n) if a not in current_batch]
         for aid in others:
             if all_paths[aid]:
                 _reserve(v_sub, e_sub, all_paths[aid], max_timestep, goal=agents[aid].target)
-        for aid in still:
-            if (time.time() - t0_sub) > subset_budget:
+                
+        # 针对当前烂摊子进行重排
+        for aid in current_batch:
+            if (time.time() - gp_start) > lns_time_budget:
                 break
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
             if s is None or g is None:
                 continue
+                
+            # 重新规划这些被卡住的车
             p = _plan_one(rail, s, ag.initial_direction, g, v_sub, e_sub,
                           max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid],
                           fast_h=(n >= 80))
@@ -879,6 +893,11 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
                 p = _pad_path(p, s, max_timestep)
                 all_paths[aid] = p
                 _reserve(v_sub, e_sub, p, max_timestep, goal=g)
+                
+    # ======================================================================
+
+
+
 
     # OPT-V5: greedy/solo/subset 改过路径后必须重建 reservation，否则 repair 在错误表上工作
     v_occ, e_occ = _rebuild_reservations(all_paths, agents, n, max_timestep)
@@ -1167,89 +1186,7 @@ def replan(
 
 
 
-def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
-    n = len(agents)
-    if n == 0: return []
-    
-    # 1. 计算基础特征供排序用
-    h_vals, slacks = [], []
-    for aid in range(n):
-        ag = agents[aid]
-        s, g = ag.initial_position, ag.target
-        if s is None or g is None:
-            h_vals.append(-1)
-            slacks.append(max_timestep)
-        else:
-            hv = _manhattan(s, g)
-            h_vals.append(hv)
-            dl = getattr(ag, "deadline", max_timestep)
-            slacks.append(dl - hv)
 
-    gp_start = time.time()
-    
-    # =================================================================
-    # OPT-TIME: 榨干 120 分钟算力！给老大难的地图分配巨额的专属时间
-    # 按照这个分配，所有图跑满最坏情况也只需 94 分钟，绝对安全！
-    # =================================================================
-    if n >= 150: time_budget = 300.0   # Level 6: 每张图给足 5 分钟！
-    elif n >= 75: time_budget = 180.0  # Level 5: 每张图 3 分钟
-    elif n >= 50: time_budget = 120.0  # Level 4: 每张图 2 分钟
-    elif n >= 37: time_budget = 60.0   # Level 3: 每张图 1 分钟
-    else: time_budget = 15.0           # 小地图秒解即可
-
-    best_paths = None
-    best_score = float('inf')
-
-    iteration = 0
-    # 开启无限宇宙循环，直到时间耗尽或找到完美解
-    while True:
-        elapsed = time.time() - gp_start
-        # 如果超时，并且我们手里已经有一个勉强能用的解，就立刻停止并返回
-        if elapsed > time_budget and best_paths is not None:
-            break
-            
-        # ====== 创造极端多样化的平行宇宙 ======
-        if iteration == 0:
-            order = sorted(range(n), key=lambda a: slacks[a])      # 宇宙0: 经典紧急度优先
-        elif iteration == 1:
-            order = sorted(range(n), key=lambda a: h_vals[a])      # 宇宙1: 短途优先(快进快出)
-        elif iteration == 2:
-            order = sorted(range(n), key=lambda a: -h_vals[a])     # 宇宙2: 长途优先(先霸占主干道)
-        elif iteration == 3:
-            order = sorted(range(n), key=lambda a: -slacks[a])     # 宇宙3: 佛系排队(反向紧急)
-        else:
-            # 宇宙 4 及以后：进入深度随机探索阶段！
-            # 加入大量随机噪音，强行拆解千年死锁
-            r = iteration % 4
-            if r == 0:
-                order = sorted(range(n), key=lambda a: slacks[a] + random.randint(-60, 60))
-            elif r == 1:
-                order = sorted(range(n), key=lambda a: h_vals[a] + random.randint(-60, 60))
-            elif r == 2:
-                # 纯随机打乱！不讲任何基本法，经常能诞生奇迹解
-                order = list(range(n))
-                random.shuffle(order) 
-            else:
-                order = sorted(range(n), key=lambda a: slacks[a] * random.random())
-        
-        # ====== 运行当前宇宙 ======
-        current_paths = _get_path_internal(agents, rail, max_timestep, order)
-        
-        # ====== 裁判打分 ======
-        current_score = _evaluate_plan(current_paths, agents, max_timestep, rail)
-        
-        # 如果得分比历史记录好，替换最佳记录
-        if current_score < best_score:
-            best_score = current_score
-            best_paths = current_paths
-        
-        # 如果这个宇宙是完美的（0个人失败），说明已经拿到满分，直接结束，不浪费时间了！
-        if current_score < 1000000:
-            break
-            
-        iteration += 1
-
-    return best_paths
 
 
 
