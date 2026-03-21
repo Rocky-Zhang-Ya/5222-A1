@@ -279,29 +279,50 @@ def _plan_one(
     # OPT-V4: 重新平衡 — 初始规划时给够搜索空间（路径质量决定 penalty 高低）
     # replan 用 n_agents>=100 档位触发低 MAX_STATES（通过 replan_n）
     # 内存估算：30000 states × 200 bytes ≈ 6MB/call，get_path 串行调用故同时只有 1 个
-    if n_agents >= 100:
-        if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
-        elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 35000
-        else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.15, 20000, 30000
-    elif n_agents >= 50:
-        if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
-        elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
-        else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 25000, 35000
-    elif n_agents >= 30:
-        if slack < 20:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 60000
-        elif slack < 50:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
-        else:
-            WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
-    else:
-        WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
+    # if n_agents >= 100:
+    #     if slack < 20:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
+    #     elif slack < 50:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.05, 25000, 35000
+    #     else:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.15, 20000, 30000
+    # elif n_agents >= 50:
+    #     if slack < 20:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
+    #     elif slack < 50:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 30000, 40000
+    #     else:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 25000, 35000
+    # elif n_agents >= 30:
+    #     if slack < 20:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 40000, 60000
+    #     elif slack < 50:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 35000, 50000
+    #     else:
+    #         WEIGHT, MAX_EXPAND, MAX_STATES = 1.1, 30000, 40000
+    # else:
+    #     WEIGHT, MAX_EXPAND, MAX_STATES = 1.0, 50000, 80000
+
+
+
+    # 修改
+    # ==========================================
+    # OPT-FAST: 极速试错模式！绝不钻牛角尖！
+    # 如果搜了 5000 步还找不到路，说明这条路被别人堵死了，直接放弃，交给下个宇宙！
+    # ==========================================
+    WEIGHT = 1.05
+    MAX_EXPAND = 5000
+    MAX_STATES = 8000
+    
+    # 游戏运行中的 replan 需要更快
+    if is_replan:
+        MAX_EXPAND = 3000
+        MAX_STATES = 5000
+
+
+
+
+
 
     if is_replan:
         MAX_STATES = min(MAX_STATES, 5000)
@@ -616,9 +637,9 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
 
 
 
-    # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----
-    
-    if failed_set and (time.time() - gp_start) < 25:  # 超过 25 秒就不做交换了，直接下一轮
+    # ---- 方案D: blocker 交换 (OPT-V4: 增加 swap 预算) ----  换方法  先关掉
+     
+    if False and failed_set and (time.time() - gp_start) < 25:  # 超过 25 秒就不做交换了，直接下一轮
         swap_budget = min(len(failed_set), 10)        # 最多只尝试交换 10 次
         swap_tried = 0
         for aid in sorted(failed_set, key=lambda a: slacks[a]):
@@ -663,8 +684,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
                 _reserve(v_occ, e_occ, old_blocker_path, max_timestep, goal=bg)
                 all_paths[blocker] = old_blocker_path
 
-    # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----
-    if failed_set and len(failed_set) <= 45 and n <= 150 and (time.time() - gp_start) < 30: # 压缩到 30 秒
+    # ---- 第三轮：反转顺序 (OPT-V5: Level6 也跑 — n<=150，控制 involved 规模) ----  换方法  先关掉
+    if False and failed_set and len(failed_set) <= 45 and n <= 150 and (time.time() - gp_start) < 30: # 压缩到 30 秒
         involved = set(failed_set)
         for aid in list(failed_set):
             b = _find_blocker(aid, agents, all_paths, v_occ, rail, n)
@@ -714,7 +735,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
         if at > deadlines[aid] * 0.9:
             late_agents.append((aid, at))
 
-    if late_agents:
+    # 换方法  先关掉
+    if False and late_agents:
         late_agents.sort(key=lambda x: slacks[x[0]])
         for aid, old_at in late_agents:
             if (time.time() - phase2_start) > phase2_budget:
@@ -766,7 +788,8 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
         if at < 0:
             not_done.append(aid)
 
-    if not_done:
+    # 换方法  先关掉
+    if False and not_done:
         not_done.sort(key=lambda a: slacks[a])
         elapsed_pre = time.time() - gp_start
         rescue_budget = 10.0  # 统一压缩到 10 秒
@@ -819,8 +842,10 @@ def _get_path_internal(agents: List[EnvAgent], rail: GridTransitionMap, max_time
     # 给小图 10 秒，大图 20 秒
     subset_budget = 20.0 if n >= 100 else 10.0
     
+
+    # 换方法  先关掉
     # 删掉那个 450 秒的冗余判断，直接把总门槛控制在 60 秒内
-    if need_subset and still and (time.time() - gp_start) < 60:
+    if False and need_subset and still and (time.time() - gp_start) < 60:
         t0_sub = time.time()
         def _sub_order(aid):
             ag = agents[aid]
