@@ -191,11 +191,27 @@ def _h_fast(pos: Position, goal: Position) -> int:
     """MEM/CPU-FIX: replan 用 Manhattan，避免频繁 BFS。"""
     return _manhattan(pos, goal)
 
-def _h_select(fast_h: bool, rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
-    """OPT-V6: fast_h 时用 Manhattan 作启发式，加速大批量 solo/subset（仍 admissible 下界）。"""
-    if fast_h:
-        return _manhattan(pos, goal)
-    return _h(rail, pos, d, goal)
+# def _h_select(fast_h: bool, rail: GridTransitionMap, pos: Position, d: int, goal: Position) -> int:
+#     """OPT-V6: fast_h 时用 Manhattan 作启发式，加速大批量 solo/subset（仍 admissible 下界）。"""
+#     if fast_h:
+#         return _manhattan(pos, goal)
+#     return _h(rail, pos, d, goal)
+
+
+
+# 把 _agent_id 传进去，以便它去 agent_h_maps 里找自己的地图
+def _h_select(fast_h: bool, rail: GridTransitionMap, pos: Position, d: int, goal: Position, _agent_id: int = -1) -> int:
+    global agent_h_maps
+    # 强制使用我们在 get_path 开头预计算的真实距离
+    if _agent_id >= 0 and _agent_id < len(agent_h_maps):
+        rd = agent_h_maps[_agent_id].get((pos[0], pos[1], d))
+        if rd is not None:
+            return rd
+            
+    # 只有在万不得已（比如获取失败）才用曼哈顿距离兜底
+    return _manhattan(pos, goal)
+
+
 
 # ======================================================================
 # Reservation Table（增量更新）
@@ -328,7 +344,7 @@ def _plan_one(
         MAX_STATES = min(MAX_STATES, 5000)
         MAX_EXPAND = min(MAX_EXPAND, 4000)
 
-    base_h = _h_select(fast_h, rail, start, start_dir, goal)
+    base_h = _h_select(fast_h, rail, start, start_dir, goal, _agent_id)
 
     deadline_horizon = t_offset + base_h + max(0, slack) + 20
     local_horizon = min(max_t, max(base_h * 5 + 100, deadline_horizon))
@@ -382,7 +398,7 @@ def _plan_one(
             if ng < best_g.get(nk, 10**18):
                 best_g[nk] = ng
                 parent[nk] = key
-                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, cur, d, goal) + 0.2, ng, x, y, d, t + 1))
+                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, cur, d, goal, _agent_id) + 0.2, ng, x, y, d, t + 1))
 
         tr = rail.get_transitions(x, y, d)
         for nd in range(len(tr)):
@@ -396,7 +412,7 @@ def _plan_one(
             if ng < best_g.get(nk, 10**18):
                 best_g[nk] = ng
                 parent[nk] = key
-                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, nxt, nd, goal), ng, nxt[0], nxt[1], nd, t + 1))
+                heapq.heappush(open_q, (ng + WEIGHT * _h_select(fast_h, rail, nxt, nd, goal, _agent_id), ng, nxt[0], nxt[1], nd, t + 1))
 
     return []
 
@@ -558,7 +574,12 @@ def _arrive_time(path: List[Position], goal: Position) -> int:
 # get_path — 内存安全版本 V2
 # ======================================================================
 
+# 在文件最上方，和你的 debug = False 等全局变量放在一起，加上这行：
+agent_h_maps = []
+
+# 然后找到你的 get_path 函数，像下面这样修改：
 def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int):
+    global agent_h_maps  # 声明使用全局变量
     _clear_all_caches()
     gc.collect()
     gp_start = time.time()
@@ -569,6 +590,42 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
 
     # MEM/CPU-FIX: 根据本实例 agent 数量调整 BFS 缓存上限
     _set_goal_cache_limit(n)
+
+    # ==========================================================
+    # OPT-ULTIMATE 1: 完美启发式预计算 (True Distance BFS)
+    # 为每个 agent 预计算真实的铁路距离，让 A* 变成精准制导导弹！
+    # ==========================================================
+    agent_h_maps = []
+    pred_graph = _build_rail_graph(rail) # 建立一次反向图
+    
+    for ag in agents:
+        g = ag.target
+        if g is None:
+            agent_h_maps.append({})
+            continue
+        
+        # 极简缓存，只存 (x, y, dir) -> dist
+        dist_map = {}
+        q = deque()
+        for d in range(4):
+            s = (g[0], g[1], d)
+            dist_map[s] = 0
+            q.append(s)
+            
+        while q:
+            cur = q.popleft()
+            cd = dist_map[cur]
+            for p in pred_graph.get(cur, ()):
+                if p not in dist_map:
+                    dist_map[p] = cd + 1
+                    q.append(p)
+        agent_h_maps.append(dist_map)
+        
+    # 清理反向图释放内存，防止 OOM
+    _RAIL_GRAPH_CACHE.clear()
+    pred_graph = None
+    gc.collect()
+    # ==========================================================
 
     all_paths: List[List[Position]] = [[] for _ in range(n)]
     v_occ = defaultdict(set)
@@ -586,7 +643,11 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
             deadlines.append(max_timestep)
             slacks.append(max_timestep)
         else:
-            hv = _h(rail, s, ag.initial_direction, g)
+            # 💡 这里非常关键：初始 Slack 计算也必须用刚才算好的真实距离！
+            hv = agent_h_maps[aid].get((s[0], s[1], ag.initial_direction))
+            if hv is None: 
+                hv = _manhattan(s, g) # 兜底保护
+            
             h_vals.append(hv)
             dl = ddl if ddl is not None else max_timestep
             deadlines.append(dl)
