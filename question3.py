@@ -880,82 +880,201 @@ def get_path(agents: List[EnvAgent], rail: GridTransitionMap, max_timestep: int)
     # 原因：贪心可能让 _arrive_time>=0，但路径与全局冲突/过晚，评测 done 仍低；旧逻辑 still 为空则完全不跑
     
 
-    # ---- OPT-TIME: 迭代式大邻域搜索 (Iterative LNS) - 专门利用剩余的一小时算力！ ----
-    def _subset_candidates():
-        out = []
-        for aid in range(n):
-            ag = agents[aid]
-            if ag.initial_position is None or ag.target is None:
-                continue
-            at = _arrive_time(all_paths[aid], ag.target)
-            ddl = deadlines[aid]
-            # 0 代表完全失败 (Failed)，最优先抢救；1 代表严重迟到，次优先
-            if at < 0:
-                out.append((0, 10**9, aid))
-            elif at > int(ddl * 0.92):
-                out.append((1, at - ddl, aid))
-        out.sort(key=lambda x: (x[0], -x[1]))
-        return [t[2] for t in out]
 
-    # 把闲置的时间预算给足：Level 6 给 5 分钟，Level 4/5 给 2-3 分钟
-    lns_time_budget = 300.0 if n >= 100 else 150.0 
+
+
+
+
+    # # ---- OPT-TIME: 迭代式大邻域搜索 (Iterative LNS) - 专门利用剩余的一小时算力！ ----
+    # def _subset_candidates():
+    #     out = []
+    #     for aid in range(n):
+    #         ag = agents[aid]
+    #         if ag.initial_position is None or ag.target is None:
+    #             continue
+    #         at = _arrive_time(all_paths[aid], ag.target)
+    #         ddl = deadlines[aid]
+    #         # 0 代表完全失败 (Failed)，最优先抢救；1 代表严重迟到，次优先
+    #         if at < 0:
+    #             out.append((0, 10**9, aid))
+    #         elif at > int(ddl * 0.92):
+    #             out.append((1, at - ddl, aid))
+    #     out.sort(key=lambda x: (x[0], -x[1]))
+    #     return [t[2] for t in out]
+
+    # # 把闲置的时间预算给足：Level 6 给 5 分钟，Level 4/5 给 2-3 分钟
+    # lns_time_budget = 300.0 if n >= 100 else 150.0 
     
-    # 开始车轮战：最多抢救 8 轮，榨干多余算力
-    for lns_iter in range(8):
-        if (time.time() - gp_start) > lns_time_budget:
+    # # 开始车轮战：最多抢救 8 轮，榨干多余算力
+    # for lns_iter in range(8):
+    #     if (time.time() - gp_start) > lns_time_budget:
+    #         break
+            
+    #     still = _subset_candidates()
+    #     if not still:
+    #         break  # 如果所有人都按时到了，完美通关，直接提前结束！
+            
+    #     def _sub_order(aid):
+    #         # 💡 核心机制：大盘依然尊重 slack 保证 deadline，但加入局部随机扰动
+    #         # 只在这些死锁的车辆内部打乱顺序，让他们互相让路
+    #         ag = agents[aid]
+    #         at = _arrive_time(all_paths[aid], ag.target)
+    #         return (0 if at < 0 else 1, slacks[aid] + random.randint(-20, 20))
+            
+    #     still.sort(key=_sub_order)
+        
+    #     # 限制每次重搜的规模，防止内存 OOM
+    #     if n >= 100:
+    #         current_batch = still[:45]
+    #     else:
+    #         current_batch = still[:25]
+            
+    #     v_sub = defaultdict(set)
+    #     e_sub = defaultdict(set)
+        
+    #     # 💡 保护机制：将健康的、没迟到的车辆路径【彻底锁死】！
+    #     # 绝不影响他们的 Deadline
+    #     others = [a for a in range(n) if a not in current_batch]
+    #     for aid in others:
+    #         if all_paths[aid]:
+    #             _reserve(v_sub, e_sub, all_paths[aid], max_timestep, goal=agents[aid].target)
+                
+    #     # 针对当前烂摊子进行重排
+    #     for aid in current_batch:
+    #         if (time.time() - gp_start) > lns_time_budget:
+    #             break
+    #         ag = agents[aid]
+    #         s, g = ag.initial_position, ag.target
+    #         if s is None or g is None:
+    #             continue
+                
+    #         # 重新规划这些被卡住的车
+    #         p = _plan_one(rail, s, ag.initial_direction, g, v_sub, e_sub,
+    #                       max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid],
+    #                       fast_h=(n >= 80))
+    #         if not p:
+    #             p = _plan_with_delay(rail, s, ag.initial_direction, g, v_sub, e_sub,
+    #                                  max_timestep, n_agents=n, slack=slacks[aid], _agent_id=aid)
+    #         if p:
+    #             p = _pad_path(p, s, max_timestep)
+    #             all_paths[aid] = p
+    #             _reserve(v_sub, e_sub, p, max_timestep, goal=g)
+                
+    # ======================================================================
+
+
+
+
+
+    # ---- OPT-ULTIMATE LNS: 破坏与重建 (Ruin & Recreate) ----
+    import copy
+
+    def _quick_eval(paths_to_eval):
+        """光速裁判：只评估 Fail 数量和总迟到 Penalty，越低越好"""
+        f_count, pen = 0, 0
+        for aid in range(n):
+            if not paths_to_eval[aid]: 
+                f_count += 1
+                continue
+            ag = agents[aid]
+            if ag.target is None: continue
+            
+            at = _arrive_time(paths_to_eval[aid], ag.target)
+            if at < 0:
+                f_count += 1
+            else:
+                dl = deadlines[aid]
+                if at > dl:
+                    pen += (at - dl)
+        return f_count * 100000 + pen  # Fail 的权重极高，优先保证存活
+
+    # 保存当前已知的最好状态
+    best_all_paths = copy.deepcopy(all_paths)
+    best_score = _quick_eval(best_all_paths)
+
+    # 榨干 80 分钟闲置算力：大图单局给 5 分钟的反复破坏重建预算！
+    lns_budget = 300.0 if n >= 100 else 120.0
+    
+    # 开启车轮战，最多循环 20 次（由于我们搜得快，大概率能跑完）
+    for lns_iter in range(20):
+        if (time.time() - gp_start) > lns_budget:
             break
             
-        still = _subset_candidates()
-        if not still:
-            break  # 如果所有人都按时到了，完美通关，直接提前结束！
-            
-        def _sub_order(aid):
-            # 💡 核心机制：大盘依然尊重 slack 保证 deadline，但加入局部随机扰动
-            # 只在这些死锁的车辆内部打乱顺序，让他们互相让路
-            ag = agents[aid]
-            at = _arrive_time(all_paths[aid], ag.target)
-            return (0 if at < 0 else 1, slacks[aid] + random.randint(-20, 20))
-            
-        still.sort(key=_sub_order)
+        # 1. 挑出烂摊子（Failed 和 Late 的车辆）
+        failed = [a for a in range(n) if agents[a].target is not None and _arrive_time(all_paths[a], agents[a].target) < 0]
+        late = [a for a in range(n) if agents[a].target is not None and 0 <= _arrive_time(all_paths[a], agents[a].target) > deadlines[a]]
         
-        # 限制每次重搜的规模，防止内存 OOM
-        if n >= 100:
-            current_batch = still[:45]
-        else:
-            current_batch = still[:25]
+        if not failed and not late:
+            break # 0 失败 0 迟到，直接完美通关！
             
+        ruin_set = set(failed + late)
+        
+        # 2. 💡 核心机制：随机拖无辜的“健康车辆”下水！
+        # 强行破坏 20% 健康车辆的路径，逼迫他们把主干道让出来！
+        healthy = [a for a in range(n) if a not in ruin_set and agents[a].target is not None]
+        num_to_ruin = min(len(healthy), max(5, int(n * 0.20))) # 撕毁 20%
+        if num_to_ruin > 0:
+            ruin_set.update(random.sample(healthy, num_to_ruin))
+            
+        ruin_list = list(ruin_set)
+        
+        # 3. 重新决定这些车辆的发车顺序
+        # Failed 最先走，其次是迟到的，最后是被无辜拖下水的，且加入高强度随机扰动
+        def ruin_sort_key(aid):
+            status = 0 if aid in failed else (1 if aid in late else 2)
+            return (status, slacks[aid] + random.randint(-80, 80))
+        ruin_list.sort(key=ruin_sort_key)
+        
+        # 4. 把剩下那些没被撕毁的健康车辆锁死在时间表里
         v_sub = defaultdict(set)
         e_sub = defaultdict(set)
-        
-        # 💡 保护机制：将健康的、没迟到的车辆路径【彻底锁死】！
-        # 绝不影响他们的 Deadline
-        others = [a for a in range(n) if a not in current_batch]
-        for aid in others:
-            if all_paths[aid]:
+        for aid in range(n):
+            if aid not in ruin_set and all_paths[aid]:
                 _reserve(v_sub, e_sub, all_paths[aid], max_timestep, goal=agents[aid].target)
                 
-        # 针对当前烂摊子进行重排
-        for aid in current_batch:
-            if (time.time() - gp_start) > lns_time_budget:
-                break
+        # 5. 对废墟中的车辆进行重新规划！
+        new_paths_for_this_iter = copy.deepcopy(all_paths)
+        for aid in ruin_list:
+            if (time.time() - gp_start) > lns_budget: break
             ag = agents[aid]
             s, g = ag.initial_position, ag.target
-            if s is None or g is None:
-                continue
-                
-            # 重新规划这些被卡住的车
+            if s is None or g is None: continue
+            
             p = _plan_one(rail, s, ag.initial_direction, g, v_sub, e_sub,
                           max_timestep, _agent_id=aid, n_agents=n, slack=slacks[aid],
-                          fast_h=(n >= 80))
+                          fast_h=False) # 坚持使用真实距离
             if not p:
                 p = _plan_with_delay(rail, s, ag.initial_direction, g, v_sub, e_sub,
                                      max_timestep, n_agents=n, slack=slacks[aid], _agent_id=aid)
             if p:
                 p = _pad_path(p, s, max_timestep)
-                all_paths[aid] = p
+                _reserve(v_sub, e_sub, p, max_timestep, goal=g)
+            else:
+                p = _pad_path([s], s, max_timestep)
                 _reserve(v_sub, e_sub, p, max_timestep, goal=g)
                 
+            new_paths_for_this_iter[aid] = p
+            
+        # 6. 💡 优胜劣汰 (Accept or Reject)
+        current_score = _quick_eval(new_paths_for_this_iter)
+        if current_score < best_score:
+            # 这个新宇宙更好！Fail 变少了！我们接受它！
+            best_score = current_score
+            best_all_paths = copy.deepcopy(new_paths_for_this_iter)
+            all_paths = copy.deepcopy(best_all_paths)
+        else:
+            # 改得更糟了，拒绝！恢复上一次的好状态，下一轮重试其他扰动！
+            all_paths = copy.deepcopy(best_all_paths)
+
+    # 最终采用得分最好的那套路径
+    all_paths = best_all_paths
     # ======================================================================
+
+
+
+
+
+
 
 
 
